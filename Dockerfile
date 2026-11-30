@@ -1,5 +1,5 @@
 # syntax=docker/dockerfile:1
-FROM oven/bun:1.4.5-alpine AS ui
+FROM dhi.io/bun:1-alpine AS ui
 WORKDIR /src
 COPY package.json bun.lock ./
 RUN bun install --frozen-lockfile
@@ -16,7 +16,7 @@ COPY --from=ui /src/internal/server/assets ./internal/server/assets
 RUN CGO_ENABLED=0 go build -o /src/out/server ./cmd/server && \
     CGO_ENABLED=0 go build -o /src/out/healthcheck ./cmd/healthcheck
 
-FROM dhi.io/static:20260611-alpine
+FROM dhi.io/static:20261020-alpine
 WORKDIR /app
 COPY --from=build /src/out/server /app/server
 COPY --from=build /src/out/healthcheck /app/healthcheck
