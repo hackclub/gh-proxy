@@ -97,7 +97,6 @@ main:focus { outline: none; }
 @media (max-width: 760px) {
   .header-inner, .nav-inner, .page, .site-footer { padding-inline: 16px; }
   .header-inner { min-height: 64px; }
-  .header-inner > span { display: none; }
   .page { padding-block: 24px 40px; }
   .home-layout, .docs-layout { grid-template-columns: minmax(0, 1fr); }
   .docs-sidebar { position: static; border-bottom: 1px solid var(--borderColor-muted); padding-bottom: 16px; }

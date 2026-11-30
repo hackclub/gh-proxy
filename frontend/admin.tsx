@@ -95,7 +95,7 @@ export function Admin({initial}: {initial: Stats}) {
   const remaining = Number(stats.coreRateRemaining || 0)
   const resetSeconds = Math.ceil((stats.coreRateResetUnix * 1000 - Date.now()) / 1000)
   return <>
-    <div className="title-row"><div><Heading as="h1">Administration</Heading><p className="muted">Monitor the token pool and manage access to the proxy.</p></div><Label variant={connected ? 'success' : 'secondary'}>{connected ? 'Live updates connected' : 'Connecting to live updates…'}</Label></div>
+    <div className="title-row"><div><Heading as="h1">Admin panel</Heading><p className="muted">Monitor the token pool and manage access to the proxy.</p></div><Label variant={connected ? 'success' : 'secondary'}>{connected ? 'Live updates connected' : 'Connecting to live updates…'}</Label></div>
     <section aria-label="Usage overview" className="admin-stats panel">
       {[["Total requests", stats.totalRequests], ["Cache hit rate", stats.cacheHitRate], ["Today's requests", stats.today], ["Average latency (24h)", stats.avgLatency]].map(([label, value]) => <div className="stat" key={label}><span className="muted">{label}</span><strong>{value}</strong></div>)}
       <div className="capacity"><div className="capacity-title"><span>Active donated tokens</span><strong>{number(stats.activeTokens)}</strong></div><p className="muted">Estimated core API capacity</p>

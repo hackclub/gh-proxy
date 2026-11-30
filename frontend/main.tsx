@@ -1,6 +1,6 @@
 import {useCallback, useEffect, useState, type ReactNode} from 'react'
 import {createRoot} from 'react-dom/client'
-import {BaseStyles, Banner, Button, Heading, Label, Link, LinkButton, NavList, UnderlineNav} from '@primer/react'
+import {BaseStyles, Banner, Button, Heading, Link, LinkButton, NavList, UnderlineNav} from '@primer/react'
 import {ThemeProvider} from '@primer/react/next'
 import {BookIcon, CodeIcon, HeartIcon, MarkGithubIcon, ShieldLockIcon} from '@primer/octicons-react'
 import '@primer/primitives/dist/css/functional/themes/light.css'
@@ -50,14 +50,14 @@ function Home() {
       <p>Thank you!<br />— Zach</p>
     </div>
     <aside className="community panel" aria-labelledby="community-title">
-      <div className="panel-heading"><HeartIcon /><Heading as="h2" id="community-title">Powered by the community</Heading></div>
+      <div className="panel-heading"><HeartIcon /><Heading as="h2" id="community-title">Powered by Hack Clubbers</Heading></div>
       <div className="panel-body">
         <p><strong>{Number(data.Donors).toLocaleString()} Hack Clubbers</strong> have donated GitHub tokens so far.</p>
         {data.LastUser && <p className="muted">Most recently, <Link href={data.LastURL}>@{data.LastUser}</Link>{data.LastAgo && ` (${data.LastAgo})`}.</p>}
         <div className="home-stats">
           <Stat value={data.TotalRequests} label="Total requests" />
-          <Stat value={data.Requests7Days} label={`7-day requests (${data.Requests7DaysLabel})`} />
-          <Stat value={data.Requests24Hours} label={`24-hour requests (${data.Requests24HoursLabel})`} />
+          <Stat value={data.Requests7Days} label="Requests in the past 7 days" />
+          <Stat value={data.Requests24Hours} label="Requests in the past 24 hours" />
           <Stat value={data.AvgLatency} label="Average response time (24h)" />
         </div>
         <LinkButton href="/docs" leadingVisual={BookIcon} block>View API documentation</LinkButton>
@@ -104,17 +104,17 @@ function App() {
   return <ThemeProvider colorMode="auto" dayScheme="light" nightScheme="dark"><BaseStyles>
     <a className="skip-link" href="#main">Skip to content</a>
     <header className="site-header">
-      <div className="header-inner"><Link href="/" className="brand"><MarkGithubIcon size={28} /><span>Hack Club <span className="muted">/</span> <strong>gh-proxy</strong></span></Link><Label>GitHub API proxy</Label></div>
+      <div className="header-inner"><Link href="/" className="brand"><MarkGithubIcon size={28} /><span>Hack Club <span className="muted">/</span> <strong>gh-proxy</strong></span></Link></div>
       <div className="nav-inner"><UnderlineNav aria-label="Main navigation">
         <UnderlineNav.Item href="/" icon={HeartIcon} aria-current={page === 'index' ? 'page' : undefined}>Donate a token</UnderlineNav.Item>
         <UnderlineNav.Item href="/docs" icon={BookIcon} aria-current={page === 'docs' ? 'page' : undefined}>API documentation</UnderlineNav.Item>
-        <UnderlineNav.Item href="/admin" icon={ShieldLockIcon} aria-current={['admin','key-created'].includes(page) ? 'page' : undefined}>Administration</UnderlineNav.Item>
+        <UnderlineNav.Item href="/admin" icon={ShieldLockIcon} aria-current={['admin','key-created'].includes(page) ? 'page' : undefined}>Admin panel</UnderlineNav.Item>
       </UnderlineNav></div>
     </header>
     <main id="main" tabIndex={-1} className={`page page-${page}`}>
       {page === 'index' ? <Home /> : page === 'admin' ? <Admin initial={data as Stats} /> : page === 'docs' ? <Docs /> : page === 'key-created' ? <KeyCreated /> : <div className="narrow"><ServerContent /></div>}
     </main>
-    <footer className="site-footer"><span><CodeIcon /> gh-proxy</span><Link href="/docs">API documentation</Link><Link href="/openapi.json">OpenAPI</Link><Link href="/llms.txt">llms.txt</Link></footer>
+    <footer className="site-footer"><span><CodeIcon /> gh-proxy</span><Link href="/docs">API documentation</Link><Link href="/openapi.json">OpenAPI</Link><Link href="/llms.txt">llms.txt</Link><Link href="https://github.com/hackclub/gh-proxy">Source</Link></footer>
   </BaseStyles></ThemeProvider>
 }
 
