@@ -98,6 +98,16 @@ func (s *Server) routes() *mux.Router {
 	r.HandleFunc("/healthz", func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusNoContent)
 	}).Methods("GET")
+	assets, err := fs.Sub(assetsFS, "assets")
+	if err != nil {
+		panic(err)
+	}
+	assetHandler := http.StripPrefix("/assets/", http.FileServer(http.FS(assets)))
+	r.PathPrefix("/assets/").HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("Cache-Control", "no-cache")
+		assetHandler.ServeHTTP(w, r)
+	}).Methods("GET", "HEAD")
 	r.HandleFunc("/", s.handleIndex).Methods("GET", "HEAD")
 	r.HandleFunc("/docs", s.handleDocs).Methods("GET", "HEAD")
 	r.HandleFunc("/openapi.json", s.handleOpenAPI).Methods("GET", "HEAD")
@@ -281,6 +291,7 @@ func humanizeDuration(d time.Duration) string {
 }
 
 func (s *Server) handleAdmin(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
 	// issue CSRF token cookie and pass value to template
 	csrf := s.issueCSRFCookie(w, r)
 	data := s.stats()
@@ -343,8 +354,10 @@ func (s *Server) handleAPIKeys(w http.ResponseWriter, r *http.Request) {
 	}
 	log.Printf("created api key for %s/%s on %s: %s", hc, app, machine, maskKey(key))
 	// Show the key once to the admin immediately
-	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	fmt.Fprintf(w, "<html><body><p>Created key for %s/%s on %s.</p><p><strong>Copy now, you won't see it again:</strong></p><pre>%s</pre><p><a href=\"/admin\">Back to admin</a></p></body></html>", hc, app, machine, key)
+	w.Header().Set("Cache-Control", "no-store")
+	s.render(w, "key-created.html", map[string]any{
+		"Username": hc, "App": app, "Machine": machine, "Key": key,
+	})
 }
 
 func (s *Server) handleDisableAPIKey(w http.ResponseWriter, r *http.Request) {
@@ -631,8 +644,8 @@ func (s *Server) renderStatus(w http.ResponseWriter, status int, name string, da
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("X-Frame-Options", "DENY")
 	w.Header().Set("Referrer-Policy", "no-referrer")
-	// allow inline script in admin.html (current page uses inline <script>)
-	w.Header().Set("Content-Security-Policy", "default-src 'self'; img-src https: data:; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'; connect-src 'self'")
+	// Primer uses inline style attributes; all executable JavaScript is served locally.
+	w.Header().Set("Content-Security-Policy", "default-src 'self'; img-src 'self' https: data:; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self'")
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.WriteHeader(status)
 	if err := s.tmpl.ExecuteTemplate(w, name, data); err != nil {
@@ -1063,3 +1076,6 @@ var templatesFS embed.FS
 var openapiFS embed.FS
 
 type upgrader struct{ websocket.Upgrader }
+
+//go:embed assets/*
+var assetsFS embed.FS

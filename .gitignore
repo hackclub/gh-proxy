@@ -32,5 +32,5 @@ secrets.txt
 credentials.json
 service-account.json
 
-# node or web build (future)
+# frontend dependencies
 node_modules/

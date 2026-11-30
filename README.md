@@ -222,3 +222,25 @@ docker run --rm -p 8080:8080 --env-file .env \
 * Hot‑reload is provided in the dev container via `air`.
 * Server logs include request lines, admin actions, OAuth events, cache activity, and errors.
 * See **`DEVELOPMENT.md`** for logging commands and tips.
+
+## Primer product UI
+
+All browser pages share GitHub's [Primer product design system](https://primer.style/product/),
+using [Primer React](https://github.com/primer/react), Primer primitives, and Octicons.
+The UI follows the system light/dark preference. Source lives in `frontend/`; Go embeds
+and serves the bundled files in `internal/server/assets/`, so running a checked-out Go
+server needs no Node runtime or external CDN. Documentation remains server-rendered.
+
+To change the UI, install [Bun](https://bun.sh/) and run:
+
+```bash
+bun install --frozen-lockfile
+bun run check
+bun run build
+go run ./cmd/server
+```
+
+Commit updated assets with their source changes. Vite builds the frontend;
+`bun run dev` watches and rebuilds the embedded assets. Go continues to serve all pages;
+restart it to pick up changes (the Compose Air watcher does this automatically).
+The production Dockerfile builds the UI in a separate Bun stage.

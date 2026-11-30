@@ -1,26 +1,13 @@
-<!DOCTYPE html>
-<html lang="en">
-  <head>
-    <meta charset="utf-8">
-    <title>404 Not Found</title>
-    <meta name="viewport" content="width=device-width,initial-scale=1">
-    <meta name="robots" content="noindex">
-    <link rel="icon" href="/icon.png" type="image/png">
-    <link rel="icon" href="/icon.svg" type="image/svg+xml">
-    <style>
-      body { font-family: -apple-system, system-ui, sans-serif; margin: 2rem; display: flex; justify-content: center; }
-      .donate-container { max-width: 720px; width: 100%; }
-      h1 { font-size: 2rem; margin-bottom: 1rem; }
-      h2 { font-size: 1.1rem; margin-top: 1.5rem; }
-      .stats-box { background: #f7f7f8; border: 1px solid #eee; border-radius: 12px; padding: 1rem; margin: 1rem 0; }
-      code { background: #f5f5f5; padding: 2px 4px; border-radius: 3px; font-family: 'Monaco', 'Menlo', monospace; }
-      ul { line-height: 1.7; }
-      .docs-link { display: inline-block; margin-top: 1rem; padding: 0.6rem 1rem; background: #f0f0f0; color: #333; text-decoration: none; border-radius: 6px; font-weight: 500; }
-      .docs-link:hover { background: #e0e0e0; }
-    </style>
-  </head>
-
-  <body>
+<!doctype html>
+<html lang="en" data-color-mode="auto" data-light-theme="light" data-dark-theme="dark">
+<head>
+  <title>404 Not Found</title>
+  <meta name="robots" content="noindex">
+  {{template "ui-head" .}}
+</head>
+<body data-page="404">
+  <div id="app"></div>
+  <div id="server-content" class="prose fallback">
     <div class="donate-container">
       <h1>404 Not Found</h1>
 
@@ -40,7 +27,9 @@
         <li><code>POST /gh/graphql</code> — GitHub GraphQL proxy (requires an <code>X-API-Key</code> header)</li>
       </ul>
 
-      <a href="/docs" class="docs-link">📚 View API Documentation</a>
+      <a href="/docs" class="docs-link">View API documentation</a>
     </div>
-  </body>
+  </div>
+  {{template "ui-data" .}}
+</body>
 </html>

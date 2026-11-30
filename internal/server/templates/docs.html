@@ -1,45 +1,24 @@
 <!doctype html>
-<html>
+<html lang="en" data-color-mode="auto" data-light-theme="light" data-dark-theme="dark">
 <head>
-  <meta charset="utf-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>gh-proxy API Documentation</title>
-  <style>
-    body { font-family: -apple-system, system-ui, sans-serif; margin: 2rem auto; max-width: 800px; line-height: 1.6; }
-    h1 { color: #333; border-bottom: 2px solid #eee; padding-bottom: 0.5rem; }
-    h2 { color: #555; margin-top: 2rem; }
-    h3 { color: #666; }
-    code { background: #f5f5f5; padding: 2px 4px; border-radius: 3px; font-family: 'Monaco', 'Menlo', monospace; }
-    pre { background: #f8f8f8; padding: 1rem; border-radius: 5px; overflow-x: auto; border-left: 4px solid #007acc; }
-    pre code { background: none; padding: 0; }
-    .endpoint { background: #fff; border: 1px solid #ddd; border-radius: 5px; padding: 1rem; margin: 1rem 0; }
-    .method { display: inline-block; padding: 2px 6px; border-radius: 3px; font-weight: bold; font-size: 0.8rem; }
-    .get { background: #61affe; color: white; }
-    .post { background: #49cc90; color: white; }
-    .nav { background: #f0f0f0; padding: 1rem; border-radius: 5px; margin-bottom: 2rem; }
-    .nav a { margin-right: 1rem; text-decoration: none; color: #007acc; }
-    .nav a:hover { text-decoration: underline; }
-    .warning { background: #fff3cd; border: 1px solid #ffeaa7; border-radius: 5px; padding: 1rem; margin: 1rem 0; }
-    .success { background: #d4edda; border: 1px solid #c3e6cb; border-radius: 5px; padding: 1rem; margin: 1rem 0; }
-  </style>
-</head>
-<body>
-  <div class="nav">
-    <a href="/">← Back to Home</a>
-    <a href="/openapi.json">OpenAPI Spec</a>
-    <a href="/llms.txt">llms.txt</a>
-    <a href="/admin">Admin Panel</a>
-  </div>
+  <title>gh-proxy API documentation</title>
 
-  <h1>🚀 gh-proxy API Documentation</h1>
-  
+  {{template "ui-head" .}}
+</head>
+<body data-page="docs">
+  <div id="app"></div>
+  <div id="server-content" class="prose fallback">
+
+
+  <h1>API documentation</h1>
+
   <p>gh-proxy is a GitHub API proxy that provides rate limiting, caching, and token pooling for GitHub API requests.</p>
 
   <div class="warning">
-    <strong>⚠️ API Key Required:</strong> All API requests require a valid API key. Contact an administrator to get one.
+    <strong>API Key Required:</strong> All API requests require a valid API key. Contact an administrator to get one.
   </div>
 
-  <h2>📋 Quick Start</h2>
+  <h2 id="quick-start">Quick Start</h2>
 
   <h3>Base URL</h3>
   <pre><code>{{.BaseURL}}</code></pre>
@@ -48,7 +27,7 @@
   <p>Include your API key in the <code>X-API-Key</code> header:</p>
   <pre><code>curl -H "X-API-Key: your_api_key_here" {{.BaseURL}}/gh/user</code></pre>
 
-  <h2>🔗 Available Endpoints</h2>
+  <h2 id="available-endpoints">Available Endpoints</h2>
 
   <div class="endpoint">
     <h3><span class="method get">GET</span> /gh/{path}</h3>
@@ -80,7 +59,7 @@ curl -X POST \
   {{.BaseURL}}/gh/graphql</code></pre>
   </div>
 
-  <h2>⚡ Rate Limiting</h2>
+  <h2 id="rate-limiting">Rate Limiting</h2>
   <p>Each API key has its own rate limit (configurable per key, default: 10 requests/second) over a one-second window.</p>
   <div class="warning">
     <p><strong>Rate Limit Exceeded:</strong> Returns <code>429 Too Many Requests</code> when limit is exceeded, with a <code>Retry-After</code> header.</p>
@@ -107,7 +86,7 @@ RateLimit-Reset: 1
 RateLimit-Policy: "default";q=10;w=1
 RateLimit: "default";r=9;t=1</code></pre>
 
-  <h2>🗄️ Caching</h2>
+  <h2 id="caching">Caching</h2>
   <p>Responses are automatically cached to improve performance:</p>
   <ul>
     <li><strong>Cached:</strong> GET and HEAD requests with successful responses (200 OK)</li>
@@ -121,7 +100,7 @@ RateLimit: "default";r=9;t=1</code></pre>
     <p><strong>Cache Miss:</strong> <code>X-Gh-Proxy-Cache: miss</code> means a fresh request was made to GitHub</p>
   </div>
 
-  <h2>📊 Response Headers</h2>
+  <h2 id="response-headers">Response Headers</h2>
   <p>The proxy adds helpful debug headers to responses:</p>
   <ul>
     <li><code>X-Gh-Proxy-Cache</code>: hit/miss - Whether response came from cache</li>
@@ -130,7 +109,7 @@ RateLimit: "default";r=9;t=1</code></pre>
     <li><code>X-Gh-Proxy-Donor</code>: GitHub user who donated the token used (when applicable)</li>
   </ul>
 
-  <h2>🔧 JavaScript/Node.js Examples</h2>
+  <h2 id="javascript-node-js-examples">JavaScript/Node.js Examples</h2>
 
   <h3>Using fetch()</h3>
   <pre><code>const response = await fetch('{{.BaseURL}}/gh/user', {
@@ -159,7 +138,7 @@ const graphql = await api.post('/graphql', {
   query: 'query { viewer { login repositories(first: 10) { nodes { name } } } }'
 });</code></pre>
 
-  <h2>🐍 Python Example</h2>
+  <h2 id="python-example">Python Example</h2>
   <pre><code>import requests
 
 headers = {'X-API-Key': 'your_api_key_here'}
@@ -172,12 +151,12 @@ user = response.json()
 graphql_query = {
     "query": "query { viewer { login name } }"
 }
-response = requests.post('{{.BaseURL}}/gh/graphql', 
-                        headers=headers, 
+response = requests.post('{{.BaseURL}}/gh/graphql',
+                        headers=headers,
                         json=graphql_query)
 data = response.json()</code></pre>
 
-  <h2>⚠️ Error Responses</h2>
+  <h2 id="error-responses">Error Responses</h2>
   <p>Every error this proxy generates is JSON, never an HTML page. The envelope is stable:</p>
   <pre><code>{
   "error": {
@@ -205,7 +184,7 @@ data = response.json()</code></pre>
     <p>Any other status on a <code>/gh/</code> request is GitHub's own response, forwarded verbatim. A <code>404</code> from <code>/gh/repos/does/not-exist</code> is GitHub's 404, with GitHub's body.</p>
   </div>
 
-  <h2>🤖 For Agents</h2>
+  <h2 id="for-agents">For Agents</h2>
   <ul>
     <li><a href="/llms.txt"><code>/llms.txt</code></a>: machine-readable site map in the <a href="https://llmstxt.org">llmstxt.org</a> format</li>
     <li><a href="/openapi.json"><code>/openapi.json</code></a>: OpenAPI 3.0.3 specification for every endpoint, header and error shape</li>
@@ -213,7 +192,7 @@ data = response.json()</code></pre>
     <li>Unknown paths return a real <code>404</code>. Send <code>Accept: application/json</code> for the JSON envelope; anything else gets a short markdown document listing where to go next.</li>
   </ul>
 
-  <h2>💡 Tips & Best Practices</h2>
+  <h2 id="tips-best-practices">Tips & Best Practices</h2>
   <ul>
     <li><strong>Cache Efficiently:</strong> Use GET requests when possible to benefit from caching</li>
     <li><strong>Handle Rate Limits:</strong> Implement exponential backoff for 429 responses</li>
@@ -222,14 +201,11 @@ data = response.json()</code></pre>
     <li><strong>Monitor Usage:</strong> Check the admin panel for usage statistics</li>
   </ul>
 
-  <h2>📞 Support</h2>
+  <h2 id="support">Support</h2>
   <p>For API keys or technical support, contact your system administrator.</p>
-  
-  <div class="nav">
-    <a href="/">← Back to Home</a>
-    <a href="/openapi.json">OpenAPI Spec</a>
-    <a href="/llms.txt">llms.txt</a>
-    <a href="/admin">Admin Panel</a>
-  </div>
+
+
+</div>
+  {{template "ui-data" .}}
 </body>
 </html>

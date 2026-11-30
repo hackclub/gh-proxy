@@ -1,0 +1,18 @@
+<!doctype html>
+<html lang="en" data-color-mode="auto" data-light-theme="light" data-dark-theme="dark">
+<head>
+  <title>API key created · gh-proxy</title>
+  <meta name="robots" content="noindex">
+  {{template "ui-head" .}}
+</head>
+<body data-page="key-created">
+  <div id="app"></div>
+  <div id="server-content" class="prose fallback">
+    <h1>API key created</h1>
+    <p>Created key for {{.Username}}/{{.App}} on {{.Machine}}.</p>
+    <p>Copy now, you won't see it again:</p><pre>{{.Key}}</pre>
+    <a href="/admin">Back to admin</a>
+  </div>
+  {{template "ui-data" .}}
+</body>
+</html>

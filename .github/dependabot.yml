@@ -7,6 +7,16 @@ registries:
     password: ${{secrets.DHI_TOKEN}}
 
 updates:
+  - package-ecosystem: bun
+    directory: /
+    schedule:
+      interval: weekly
+      day: monday
+    groups:
+      primer-ui:
+        patterns:
+          - "*"
+
   - package-ecosystem: gomod
     directory: /
     schedule:
