@@ -1,5 +1,5 @@
 # syntax=docker/dockerfile:1
-FROM dhi.io/bun:1-alpine AS ui
+FROM dhi.io/bun:1-alpine-dev AS ui
 WORKDIR /src
 COPY package.json bun.lock ./
 RUN bun install --frozen-lockfile
@@ -7,7 +7,7 @@ COPY tsconfig.json vite.config.ts ./
 COPY frontend ./frontend
 RUN bun run build
 
-FROM dhi.io/golang:1 AS build
+FROM dhi.io/golang:1-dev AS build
 WORKDIR /src
 COPY go.mod go.sum* ./
 RUN go mod download
