@@ -119,3 +119,25 @@ func TestMemoryCacheKeyDifferentiatesRequests(t *testing.T) {
 		t.Error("different GraphQL bodies must not share cache key")
 	}
 }
+
+func TestMemoryCachePutOwnedWithTTLExpiresWithoutSWR(t *testing.T) {
+	now := time.Date(2026, 12, 28, 12, 0, 0, 0, time.UTC)
+	// Even with maxAge=0 (unbounded normal entries), explicit TTL entries must expire.
+	m := NewMemory(0, 10, 60)
+	m.now = func() time.Time { return now }
+
+	key := Key("GET", "/missing", nil)
+	hdr := http.Header{}
+	hdr.Set("ETag", `"neg-etag"`)
+	m.PutOwnedWithTTL(key, http.StatusNotFound, hdr, []byte(`{"message":"Not Found"}`), "", 30*time.Second)
+
+	if e, st := m.Lookup(key); st != LookupFresh || e.Status != http.StatusNotFound {
+		t.Fatalf("within TTL got (%+v, %v), want 404 LookupFresh", e, st)
+	}
+
+	// Past 30s: must expire immediately with no SWR and no ETag retention.
+	now = now.Add(31 * time.Second)
+	if _, st := m.Lookup(key); st != LookupMiss {
+		t.Fatalf("after negative TTL got state %v, want LookupMiss", st)
+	}
+}

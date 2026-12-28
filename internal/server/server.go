@@ -55,6 +55,11 @@ type Server struct {
 	apiKeys      *apiKeyCache
 	sf           singleflight.Group
 	revalidating singleflight.Group
+	// cached homepage stats (30s TTL)
+	indexMu      sync.RWMutex
+	indexData    map[string]any
+	indexExpires time.Time
+	indexSF      singleflight.Group
 	// buffered request logs and usage counters
 	usage     *statsWriter
 	stopUsage context.CancelFunc
@@ -76,6 +81,7 @@ func New(pool *pgxpool.Pool, cfg config.Config) *Server {
 	go s.usage.run(usageCtx, time.Second)
 	go s.gh.RunRateWriter(usageCtx, time.Second)
 	go s.gh.RunTokenSync(usageCtx, 10*time.Second)
+	go s.gh.Warmup(usageCtx)
 	go s.broadcastStatsLoop(usageCtx, time.Second)
 	s.u = upgrader{Upgrader: websocket.Upgrader{CheckOrigin: s.checkWebsocketOrigin}}
 	s.tmpl = template.Must(template.ParseFS(templatesFS, "templates/*.html"))
@@ -109,7 +115,7 @@ func (s *Server) routes() *mux.Router {
 	assetHandler := http.StripPrefix("/assets/", http.FileServer(http.FS(assets)))
 	r.PathPrefix("/assets/").HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("X-Content-Type-Options", "nosniff")
-		w.Header().Set("Cache-Control", "no-cache")
+		w.Header().Set("Cache-Control", "public, max-age=300, stale-while-revalidate=600")
 		assetHandler.ServeHTTP(w, r)
 	}).Methods("GET", "HEAD")
 	r.HandleFunc("/", s.handleIndex).Methods("GET", "HEAD")
@@ -184,54 +190,80 @@ func (s *Server) basicAuth(next http.Handler) http.Handler {
 	})
 }
 
+const indexStatsCacheTTL = 30 * time.Second
+
 func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request) {
-	var donors int
-	var totalRequests, requests7Days, requests24Hours, latencyUs24Hours, latencySamples24Hours int64
-	var lastUser, lastURL, lastAgo string
-	var lastAt *time.Time
-	statsTrackingStartedAt := time.Now()
-	_ = s.pool.QueryRow(r.Context(), `SELECT COUNT(*) FROM donated_tokens WHERE revoked=false`).Scan(&donors)
-	_ = s.pool.QueryRow(r.Context(), `SELECT github_user, created_at FROM donated_tokens WHERE revoked=false ORDER BY created_at DESC LIMIT 1`).Scan(&lastUser, &lastAt)
-	_ = s.pool.QueryRow(r.Context(), `
-		SELECT
-			COALESCE((SELECT total_requests FROM system_stats WHERE id = 1), 0),
-			COALESCE(SUM(requests) FILTER (WHERE hour >= date_trunc('hour', now()) - interval '167 hours'), 0),
-			COALESCE(SUM(requests) FILTER (WHERE hour >= date_trunc('hour', now()) - interval '23 hours'), 0),
-			COALESCE(SUM(latency_us_sum) FILTER (WHERE hour >= date_trunc('hour', now()) - interval '23 hours'), 0),
-			COALESCE(SUM(latency_samples) FILTER (WHERE hour >= date_trunc('hour', now()) - interval '23 hours'), 0),
-			COALESCE((SELECT stats_tracking_started_at FROM system_stats WHERE id = 1), now())
-		FROM request_stats_hourly
-	`).Scan(&totalRequests, &requests7Days, &requests24Hours, &latencyUs24Hours, &latencySamples24Hours, &statsTrackingStartedAt)
-	if lastUser != "" {
-		lastURL = "https://github.com/" + lastUser
-	}
-	if lastAt != nil {
-		lastAgo = humanizeDuration(time.Since(*lastAt))
-	}
-	requests7DaysLabel := "since tracking began"
-	if time.Since(statsTrackingStartedAt) >= 7*24*time.Hour {
-		requests7DaysLabel = "in the past 7 days"
-	}
-	requests24HoursLabel := "since tracking began"
-	if time.Since(statsTrackingStartedAt) >= 24*time.Hour {
-		requests24HoursLabel = "in the past 24 hours"
-	}
-	data := map[string]any{
-		"Donors":               donors,
-		"LastUser":             lastUser,
-		"LastURL":              lastURL,
-		"LastAgo":              lastAgo,
-		"TotalRequests":        formatNumber(totalRequests),
-		"Requests7Days":        formatNumber(requests7Days),
-		"Requests7DaysLabel":   requests7DaysLabel,
-		"Requests24Hours":      formatNumber(requests24Hours),
-		"Requests24HoursLabel": requests24HoursLabel,
-		"AvgLatency":           formatLatency(latencyUs24Hours, latencySamples24Hours),
-	}
+	data := s.loadIndexStats(r.Context())
+	w.Header().Set("Cache-Control", "public, max-age=30, stale-while-revalidate=60")
 	s.render(w, "index.html", data)
 }
 
+func (s *Server) loadIndexStats(ctx context.Context) map[string]any {
+	s.indexMu.RLock()
+	if s.indexData != nil && time.Now().Before(s.indexExpires) {
+		cached := s.indexData
+		s.indexMu.RUnlock()
+		return cached
+	}
+	s.indexMu.RUnlock()
+
+	v, _, _ := s.indexSF.Do("index", func() (any, error) {
+		var donors int
+		var totalRequests, requests7Days, requests24Hours, latencyUs24Hours, latencySamples24Hours int64
+		var lastUser, lastURL, lastAgo string
+		var lastAt *time.Time
+		statsTrackingStartedAt := time.Now()
+		qctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+		defer cancel()
+		_ = s.pool.QueryRow(qctx, `SELECT COUNT(*) FROM donated_tokens WHERE revoked=false`).Scan(&donors)
+		_ = s.pool.QueryRow(qctx, `SELECT github_user, created_at FROM donated_tokens WHERE revoked=false ORDER BY created_at DESC LIMIT 1`).Scan(&lastUser, &lastAt)
+		_ = s.pool.QueryRow(qctx, `
+			SELECT
+				COALESCE((SELECT total_requests FROM system_stats WHERE id = 1), 0),
+				COALESCE(SUM(requests) FILTER (WHERE hour >= date_trunc('hour', now()) - interval '167 hours'), 0),
+				COALESCE(SUM(requests) FILTER (WHERE hour >= date_trunc('hour', now()) - interval '23 hours'), 0),
+				COALESCE(SUM(latency_us_sum) FILTER (WHERE hour >= date_trunc('hour', now()) - interval '23 hours'), 0),
+				COALESCE(SUM(latency_samples) FILTER (WHERE hour >= date_trunc('hour', now()) - interval '23 hours'), 0),
+				COALESCE((SELECT stats_tracking_started_at FROM system_stats WHERE id = 1), now())
+			FROM request_stats_hourly
+		`).Scan(&totalRequests, &requests7Days, &requests24Hours, &latencyUs24Hours, &latencySamples24Hours, &statsTrackingStartedAt)
+		if lastUser != "" {
+			lastURL = "https://github.com/" + lastUser
+		}
+		if lastAt != nil {
+			lastAgo = humanizeDuration(time.Since(*lastAt))
+		}
+		requests7DaysLabel := "since tracking began"
+		if time.Since(statsTrackingStartedAt) >= 7*24*time.Hour {
+			requests7DaysLabel = "in the past 7 days"
+		}
+		requests24HoursLabel := "since tracking began"
+		if time.Since(statsTrackingStartedAt) >= 24*time.Hour {
+			requests24HoursLabel = "in the past 24 hours"
+		}
+		data := map[string]any{
+			"Donors":               donors,
+			"LastUser":             lastUser,
+			"LastURL":              lastURL,
+			"LastAgo":              lastAgo,
+			"TotalRequests":        formatNumber(totalRequests),
+			"Requests7Days":        formatNumber(requests7Days),
+			"Requests7DaysLabel":   requests7DaysLabel,
+			"Requests24Hours":      formatNumber(requests24Hours),
+			"Requests24HoursLabel": requests24HoursLabel,
+			"AvgLatency":           formatLatency(latencyUs24Hours, latencySamples24Hours),
+		}
+		s.indexMu.Lock()
+		s.indexData = data
+		s.indexExpires = time.Now().Add(indexStatsCacheTTL)
+		s.indexMu.Unlock()
+		return data, nil
+	})
+	return v.(map[string]any)
+}
+
 func (s *Server) handleDocs(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "public, max-age=300")
 	data := map[string]any{
 		"BaseURL": s.cfg.BaseURL,
 	}
@@ -245,6 +277,7 @@ func (s *Server) handleOpenAPI(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "public, max-age=300")
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write(data)
 }
@@ -440,10 +473,13 @@ func (s *Server) serveProxy(w http.ResponseWriter, r *http.Request, target strin
 		s.jsonError(w, "REQUEST_TOO_LARGE", "Request body too large", fmt.Sprintf("Maximum allowed size is %d bytes", s.cfg.MaxProxyBodyBytes), http.StatusRequestEntityTooLarge)
 		return
 	}
-	if s.cfg.MaxProxyBodyBytes > 0 {
-		r.Body = http.MaxBytesReader(w, r.Body, s.cfg.MaxProxyBodyBytes)
+	var body []byte
+	if r.Method != http.MethodGet && r.Method != http.MethodHead && r.ContentLength != 0 {
+		if s.cfg.MaxProxyBodyBytes > 0 {
+			r.Body = http.MaxBytesReader(w, r.Body, s.cfg.MaxProxyBodyBytes)
+		}
+		body, _ = io.ReadAll(r.Body)
 	}
-	body, _ := io.ReadAll(r.Body)
 	defer r.Body.Close()
 
 	fullTarget := targetWithQuery(target, r.URL.RawQuery)
@@ -457,7 +493,7 @@ func (s *Server) serveProxy(w http.ResponseWriter, r *http.Request, target strin
 	var hasStale bool
 
 	if cacheable && s.cache != nil {
-		cacheKey = cache.Key(r.Method, fullTarget, body)
+		cacheKey = canonicalCacheKey(r.Method, fullTarget, cat, body)
 		entry, state := s.cache.Lookup(cacheKey)
 		if noCache {
 			if entry.ETag != "" && state != cache.LookupMiss {
@@ -514,7 +550,11 @@ func (s *Server) serveProxy(w http.ResponseWriter, r *http.Request, target strin
 				sendGzip := upstreamGzip && acceptsGzip
 				writeProxyHeaders(w.Header(), headers, "miss", cat, display, donor, rlState, sendGzip)
 				w.WriteHeader(status)
-				return &swallowErrorWriter{w: w}, upstreamGzip && !acceptsGzip, s.maxCaptureBytes(true)
+				sw := newSwallowErrorWriter(w)
+				if sw.flusher != nil {
+					sw.flusher.Flush()
+				}
+				return sw, upstreamGzip && !acceptsGzip, s.maxCaptureBytes(true)
 			},
 		}
 		res, doErr := s.gh.DoWithOptions(fctx, opts)
@@ -538,9 +578,7 @@ func (s *Server) serveProxy(w http.ResponseWriter, r *http.Request, target strin
 				cacheStatus: "revalidated",
 			}, nil
 		}
-		if s.cache != nil && isCacheableResponse(cat, res) {
-			s.cache.Put(cacheKey, res.Status, res.Headers, res.Body, res.ContentEncoding)
-		}
+		s.storeCacheResponse(cacheKey, r.Method, cat, res)
 		return &fetchResult{
 			status:      res.Status,
 			headers:     res.Headers.Clone(),
@@ -582,7 +620,6 @@ func (s *Server) afterRequest(ctx context.Context, start time.Time, apiKeyHash, 
 	}
 	s.totalReq.Add(1)
 	s.usage.record(apiKeyHash, method, path, status, hit, time.Since(start))
-	log.Printf("%s %s -> %d (%s)", method, path, status, map[bool]string{true: "cache", false: "origin"}[hit])
 	s.hub.broadcastRecent(map[string]any{"method": method, "path": path, "created_at": time.Now(), "display": display})
 }
 
@@ -841,6 +878,10 @@ func (s *Server) requestLogger(next http.Handler) http.Handler {
 		next.ServeHTTP(lrw, r)
 		dur := time.Since(start)
 		apiKey := maskKey(r.Header.Get("X-API-Key"))
+		if cacheState := lrw.Header().Get("X-Gh-Proxy-Cache"); cacheState != "" {
+			log.Printf("%s %s %d (%s) cache=%s ua=%q key=%s", r.Method, r.URL.Path, lrw.status, dur.Truncate(time.Millisecond), cacheState, r.UserAgent(), apiKey)
+			return
+		}
 		log.Printf("%s %s %d (%s) ua=%q key=%s", r.Method, r.URL.Path, lrw.status, dur.Truncate(time.Millisecond), r.UserAgent(), apiKey)
 	})
 }
@@ -853,6 +894,16 @@ type loggingResponseWriter struct {
 func (l *loggingResponseWriter) WriteHeader(code int) {
 	l.status = code
 	l.ResponseWriter.WriteHeader(code)
+}
+
+func (l *loggingResponseWriter) Flush() {
+	if f, ok := l.ResponseWriter.(http.Flusher); ok {
+		f.Flush()
+	}
+}
+
+func (l *loggingResponseWriter) Unwrap() http.ResponseWriter {
+	return l.ResponseWriter
 }
 
 // Ensure websocket upgrades work through our wrapper

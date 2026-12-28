@@ -21,6 +21,7 @@ WORKDIR /app
 COPY --from=build /src/out/server /app/server
 COPY --from=build /src/out/healthcheck /app/healthcheck
 EXPOSE 8080
+ENV GOGC=200
 USER 65532:65532
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 CMD ["/app/healthcheck"]
 ENTRYPOINT ["/app/server"]

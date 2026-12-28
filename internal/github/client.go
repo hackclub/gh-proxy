@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -16,6 +17,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -24,7 +26,8 @@ import (
 
 type Client struct {
 	pool       *pgxpool.Pool
-	http       *http.Client
+	httpPool   []*http.Client
+	httpNext   atomic.Uint64
 	refreshing sync.Map
 
 	tokens *tokenPool
@@ -35,6 +38,9 @@ type Client struct {
 }
 
 const (
+	// httpPoolSize shards outbound requests across multiple HTTP/2 connections
+	// to avoid single-TCP head-of-line blocking on high-RTT links.
+	httpPoolSize = 4
 	// maxAttempts bounds how many donated tokens one request may try.
 	maxAttempts = 3
 	// minCooldown prevents hot-looping a token when clocks are slightly skewed.
@@ -49,30 +55,73 @@ const (
 type rateKey struct{ tokenID, category string }
 
 func New(pool *pgxpool.Pool) *Client {
+	sessionCache := tls.NewLRUClientSessionCache(64)
 	dialer := &net.Dialer{
 		Timeout:   5 * time.Second,
 		KeepAlive: 30 * time.Second,
 	}
-	transport := &http.Transport{
-		DialContext:           dialer.DialContext,
-		ForceAttemptHTTP2:     true,
-		MaxIdleConns:          200,
-		MaxIdleConnsPerHost:   100,
-		IdleConnTimeout:       90 * time.Second,
-		TLSHandshakeTimeout:   5 * time.Second,
-		ResponseHeaderTimeout: 10 * time.Second,
-		DisableCompression:    true,
+	clients := make([]*http.Client, httpPoolSize)
+	for i := range clients {
+		tr := &http.Transport{
+			DialContext:           dialer.DialContext,
+			ForceAttemptHTTP2:     true,
+			MaxIdleConns:          100,
+			MaxIdleConnsPerHost:   50,
+			IdleConnTimeout:       90 * time.Second,
+			TLSHandshakeTimeout:   5 * time.Second,
+			ResponseHeaderTimeout: 10 * time.Second,
+			DisableCompression:    true,
+			TLSClientConfig: &tls.Config{
+				MinVersion:         tls.VersionTLS13,
+				ClientSessionCache: sessionCache,
+			},
+		}
+		clients[i] = &http.Client{
+			Timeout:   15 * time.Second, // Faster timeout for high throughput
+			Transport: tr,
+		}
 	}
 
 	return &Client{
-		pool:   pool,
-		tokens: newTokenPool(),
-		rates:  make(map[rateKey]limitCat),
-		http: &http.Client{
-			Timeout:   15 * time.Second, // Faster timeout for high throughput
-			Transport: transport,
-		},
+		pool:     pool,
+		httpPool: clients,
+		tokens:   newTokenPool(),
+		rates:    make(map[rateKey]limitCat),
 	}
+}
+
+func (c *Client) httpClient() *http.Client {
+	if len(c.httpPool) == 1 {
+		return c.httpPool[0]
+	}
+	i := c.httpNext.Add(1) - 1
+	return c.httpPool[i%uint64(len(c.httpPool))]
+}
+
+// Warmup establishes DNS, TCP, TLS 1.3, and HTTP/2 connections to api.github.com
+// across the transport pool so early requests after startup skip cold handshakes.
+func (c *Client) Warmup(ctx context.Context) {
+	var wg sync.WaitGroup
+	for _, hc := range c.httpPool {
+		wg.Add(1)
+		go func(hc *http.Client) {
+			defer wg.Done()
+			wctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+			defer cancel()
+			req, err := http.NewRequestWithContext(wctx, http.MethodHead, "https://api.github.com/", nil)
+			if err != nil {
+				return
+			}
+			req.Header.Set("User-Agent", "gh-proxy/1.0")
+			resp, err := hc.Do(req)
+			if err != nil {
+				return
+			}
+			_, _ = io.Copy(io.Discard, resp.Body)
+			_ = resp.Body.Close()
+		}(hc)
+	}
+	wg.Wait()
 }
 
 type rateLimits struct {
@@ -107,7 +156,7 @@ func (c *Client) refreshRate(tokenID string, token string) {
 	if token != "" {
 		req.Header.Set("Authorization", "Bearer "+token)
 	}
-	resp, err := c.http.Do(req)
+	resp, err := c.httpClient().Do(req)
 	if err != nil {
 		return
 	}
@@ -247,7 +296,9 @@ func (c *Client) SetStaticTokens(tokens []StaticToken) {
 
 // SetTransport replaces the underlying HTTP transport used for GitHub requests.
 func (c *Client) SetTransport(rt http.RoundTripper) {
-	c.http.Transport = rt
+	for _, hc := range c.httpPool {
+		hc.Transport = rt
+	}
 }
 
 // InvalidateTokens triggers a background refresh of the in-memory token pool so
@@ -645,7 +696,7 @@ func (c *Client) send(ctx context.Context, opts RequestOptions, target githubTar
 	if opts.IfNoneMatch != "" && (opts.Method == http.MethodGet || opts.Method == http.MethodHead) {
 		req.Header.Set("If-None-Match", opts.IfNoneMatch)
 	}
-	resp, err := c.http.Do(req)
+	resp, err := c.httpClient().Do(req)
 	if err != nil {
 		return Response{}, err
 	}

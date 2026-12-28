@@ -109,15 +109,15 @@ func (m *MemoryCache) Lookup(key string) (Entry, LookupState) {
 	it := el.Value.(*memItem)
 	now := m.now()
 
-	if m.maxAge <= 0 || now.Before(it.entry.ExpiresAt) {
+	if it.entry.ExpiresAt.IsZero() || now.Before(it.entry.ExpiresAt) {
 		m.lru.MoveToFront(el)
 		return it.entry, LookupFresh
 	}
-	if m.staleWhileRevalidate > 0 && now.Before(it.staleUntil) {
+	if !it.staleUntil.IsZero() && now.Before(it.staleUntil) {
 		m.lru.MoveToFront(el)
 		return it.entry, LookupStale
 	}
-	if it.entry.ETag != "" && now.Before(it.retainTilt) {
+	if it.entry.ETag != "" && !it.retainTilt.IsZero() && now.Before(it.retainTilt) {
 		m.lru.MoveToFront(el)
 		return it.entry, LookupExpiredWithETag
 	}
@@ -126,18 +126,38 @@ func (m *MemoryCache) Lookup(key string) (Entry, LookupState) {
 	return Entry{}, LookupMiss
 }
 
-// Put inserts or updates a cached response under key. Oversized entries are
-// ignored without evicting existing entries.
+// Put inserts or updates a cached response under key, copying body so callers
+// may safely mutate their slice afterward. Oversized entries are ignored
+// without evicting existing entries.
 func (m *MemoryCache) Put(key string, status int, headers http.Header, body []byte, contentEncoding string) {
-	now := m.now()
-	hdrCopy := headers.Clone()
 	bodyCopy := make([]byte, len(body))
 	copy(bodyCopy, body)
+	m.putInternal(key, status, headers, bodyCopy, contentEncoding, m.maxAge, m.staleWhileRevalidate, m.etagRetention)
+}
+
+// PutOwned stores body without copying; callers must not mutate body afterward.
+func (m *MemoryCache) PutOwned(key string, status int, headers http.Header, body []byte, contentEncoding string) {
+	m.putInternal(key, status, headers, body, contentEncoding, m.maxAge, m.staleWhileRevalidate, m.etagRetention)
+}
+
+// PutOwnedWithTTL stores body without copying under an explicit TTL with no
+// stale-while-revalidate or ETag retention (used for short-TTL negative caches
+// such as 404/301).
+func (m *MemoryCache) PutOwnedWithTTL(key string, status int, headers http.Header, body []byte, contentEncoding string, ttl time.Duration) {
+	if ttl <= 0 {
+		return
+	}
+	m.putInternal(key, status, headers, body, contentEncoding, ttl, 0, 0)
+}
+
+func (m *MemoryCache) putInternal(key string, status int, headers http.Header, body []byte, contentEncoding string, ttl, swr, etagRetain time.Duration) {
+	now := m.now()
+	hdrCopy := headers.Clone()
 
 	entry := Entry{
 		Status:          status,
 		Headers:         hdrCopy,
-		Body:            bodyCopy,
+		Body:            body,
 		ContentEncoding: contentEncoding,
 		ETag:            hdrCopy.Get("ETag"),
 		CreatedAt:       now,
@@ -152,10 +172,10 @@ func (m *MemoryCache) Put(key string, status int, headers http.Header, body []by
 	}
 
 	var staleUntil, retainUntil time.Time
-	if m.maxAge > 0 {
-		entry.ExpiresAt = now.Add(m.maxAge)
-		staleUntil = entry.ExpiresAt.Add(m.staleWhileRevalidate)
-		retainUntil = entry.ExpiresAt.Add(m.etagRetention)
+	if ttl > 0 {
+		entry.ExpiresAt = now.Add(ttl)
+		staleUntil = entry.ExpiresAt.Add(swr)
+		retainUntil = entry.ExpiresAt.Add(etagRetain)
 	}
 
 	if el, ok := m.items[key]; ok {
@@ -227,9 +247,6 @@ func (m *MemoryCache) Refresh(key string, freshHeaders http.Header) (Entry, bool
 
 // Cleanup drops entries that are past both SWR and ETag retention.
 func (m *MemoryCache) Cleanup() int {
-	if m.maxAge <= 0 {
-		return 0
-	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
@@ -238,7 +255,14 @@ func (m *MemoryCache) Cleanup() int {
 	for el := m.lru.Back(); el != nil; {
 		prev := el.Prev()
 		it := el.Value.(*memItem)
-		keepUntil := it.staleUntil
+		if it.entry.ExpiresAt.IsZero() {
+			el = prev
+			continue
+		}
+		keepUntil := it.entry.ExpiresAt
+		if it.staleUntil.After(keepUntil) {
+			keepUntil = it.staleUntil
+		}
 		if it.entry.ETag != "" && it.retainTilt.After(keepUntil) {
 			keepUntil = it.retainTilt
 		}

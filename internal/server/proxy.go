@@ -41,8 +41,14 @@ type fetchResult struct {
 }
 
 type swallowErrorWriter struct {
-	w   io.Writer
-	err error
+	w       io.Writer
+	flusher http.Flusher
+	err     error
+}
+
+func newSwallowErrorWriter(w http.ResponseWriter) *swallowErrorWriter {
+	flusher, _ := w.(http.Flusher)
+	return &swallowErrorWriter{w: w, flusher: flusher}
 }
 
 func (s *swallowErrorWriter) Write(p []byte) (int, error) {
@@ -53,6 +59,9 @@ func (s *swallowErrorWriter) Write(p []byte) (int, error) {
 	if err != nil {
 		s.err = err
 		return len(p), nil
+	}
+	if s.flusher != nil {
+		s.flusher.Flush()
 	}
 	return n, nil
 }
@@ -149,18 +158,53 @@ func hasGraphQLErrors(hdr http.Header, body []byte) bool {
 	return len(payload.Errors) > 0
 }
 
-func isCacheableResponse(cat string, res gh.Response) bool {
-	if res.Status != http.StatusOK || res.ReadErr != nil || res.Truncated {
-		return false
+func canonicalCacheKey(method, fullTarget, cat string, body []byte) string {
+	if method == http.MethodPost && cat == "graphql" && len(body) > 0 {
+		if canon, ok := canonicalizeGraphQLBody(body); ok {
+			return cache.Key(method, fullTarget, canon)
+		}
+	}
+	return cache.Key(method, fullTarget, body)
+}
+
+func canonicalizeGraphQLBody(body []byte) ([]byte, bool) {
+	dec := json.NewDecoder(bytes.NewReader(body))
+	dec.UseNumber()
+	var raw map[string]any
+	if err := dec.Decode(&raw); err != nil || raw == nil {
+		return nil, false
+	}
+	if q, ok := raw["query"].(string); ok {
+		raw["query"] = strings.TrimSpace(q)
+	}
+	canon, err := json.Marshal(raw)
+	if err != nil {
+		return nil, false
+	}
+	return canon, true
+}
+
+func (s *Server) storeCacheResponse(key, method, cat string, res gh.Response) {
+	if s.cache == nil || res.ReadErr != nil || res.Truncated {
+		return
 	}
 	cc := strings.ToLower(res.Headers.Get("Cache-Control"))
 	if strings.Contains(cc, "no-cache") || strings.Contains(cc, "no-store") {
-		return false
+		return
 	}
-	if cat == "graphql" && hasGraphQLErrors(res.Headers, res.Body) {
-		return false
+	if res.Status == http.StatusOK {
+		if cat == "graphql" && hasGraphQLErrors(res.Headers, res.Body) {
+			return
+		}
+		s.cache.PutOwned(key, res.Status, res.Headers, res.Body, res.ContentEncoding)
+		return
 	}
-	return true
+	if (method == http.MethodGet || method == http.MethodHead) &&
+		(res.Status == http.StatusNotFound || res.Status == http.StatusGone || res.Status == http.StatusMovedPermanently) {
+		if ttl := time.Duration(s.cfg.NegativeCacheTime.Duration()) * time.Second; ttl > 0 {
+			s.cache.PutOwnedWithTTL(key, res.Status, res.Headers, res.Body, res.ContentEncoding, ttl)
+		}
+	}
 }
 
 func addVaryHeader(h http.Header, token string) {
@@ -242,9 +286,7 @@ func (s *Server) revalidateAsync(key, method, fullTarget string, body []byte, et
 				s.cache.Refresh(key, res.Headers)
 				return nil, nil
 			}
-			if isCacheableResponse(cat, res) {
-				s.cache.Put(key, res.Status, res.Headers, res.Body, res.ContentEncoding)
-			}
+			s.storeCacheResponse(key, method, cat, res)
 			return nil, nil
 		})
 	}()
@@ -290,7 +332,10 @@ func (s *Server) proxyDirect(w http.ResponseWriter, r *http.Request, start time.
 			sendGzip := upstreamGzip && acceptsGzip
 			writeProxyHeaders(w.Header(), headers, "miss", cat, display, donor, rlState, sendGzip)
 			w.WriteHeader(status)
-			sw = &swallowErrorWriter{w: w}
+			sw = newSwallowErrorWriter(w)
+			if sw.flusher != nil {
+				sw.flusher.Flush()
+			}
 			return sw, upstreamGzip && !acceptsGzip, s.maxCaptureBytes(cacheable)
 		},
 	}
@@ -300,8 +345,8 @@ func (s *Server) proxyDirect(w http.ResponseWriter, r *http.Request, start time.
 		log.Println("proxy error:", err)
 	}
 	if streamed {
-		if cacheable && s.cache != nil && isCacheableResponse(cat, res) {
-			s.cache.Put(cacheKey, res.Status, res.Headers, res.Body, res.ContentEncoding)
+		if cacheable {
+			s.storeCacheResponse(cacheKey, r.Method, cat, res)
 		}
 		s.afterRequest(r.Context(), start, apiKeyHash, display, r.Method, r.URL.Path, streamStatus, false)
 		return
@@ -322,8 +367,8 @@ func (s *Server) proxyDirect(w http.ResponseWriter, r *http.Request, start time.
 		s.afterRequest(r.Context(), start, apiKeyHash, display, r.Method, r.URL.Path, refreshed.Status, false)
 		return
 	}
-	if cacheable && s.cache != nil && isCacheableResponse(cat, res) {
-		s.cache.Put(cacheKey, res.Status, res.Headers, res.Body, res.ContentEncoding)
+	if cacheable {
+		s.storeCacheResponse(cacheKey, r.Method, cat, res)
 	}
 	sendGzip := res.ContentEncoding == "gzip" && acceptsGzip
 	writeProxyHeaders(w.Header(), res.Headers, "miss", cat, display, res.Donor, rlState, sendGzip)
