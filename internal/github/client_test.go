@@ -1,6 +1,8 @@
 package github
 
 import (
+	"bytes"
+	"compress/gzip"
 	"context"
 	"errors"
 	"fmt"
@@ -528,5 +530,170 @@ func TestClientDoConcurrentRace(t *testing.T) {
 	wg.Wait()
 	if okCount.Load() != 32*20 {
 		t.Errorf("okCount = %d, want %d", okCount.Load(), 32*20)
+	}
+}
+
+func gzipString(t *testing.T, s string) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	gz := gzip.NewWriter(&buf)
+	if _, err := gz.Write([]byte(s)); err != nil {
+		t.Fatal(err)
+	}
+	if err := gz.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return buf.Bytes()
+}
+
+func TestTransportEnablesHTTP2AndDisablesAutoDecompression(t *testing.T) {
+	c := New(nil)
+	tr, ok := c.http.Transport.(*http.Transport)
+	if !ok {
+		t.Fatalf("transport = %T, want *http.Transport", c.http.Transport)
+	}
+	if !tr.ForceAttemptHTTP2 {
+		t.Error("expected ForceAttemptHTTP2 to be true")
+	}
+	if !tr.DisableCompression {
+		t.Error("expected DisableCompression to be true for gzip pass-through")
+	}
+	if tr.MaxIdleConnsPerHost < 100 {
+		t.Errorf("MaxIdleConnsPerHost = %d, want >= 100", tr.MaxIdleConnsPerHost)
+	}
+}
+
+func TestClientDoWithOptionsGzipPassThroughAndGzippedErrorRetry(t *testing.T) {
+	now := time.Date(2026, 12, 28, 12, 0, 0, 0, time.UTC)
+	resetUnix := strconv.FormatInt(now.Add(30*time.Minute).Unix(), 10)
+	badCredsGZ := gzipString(t, `{"message":"Bad credentials"}`)
+	okGZ := gzipString(t, `{"ok":true}`)
+
+	c := newTestClient(&now, func(r *http.Request) (*http.Response, error) {
+		if r.Header.Get("Authorization") == "Bearer tok-revoked" {
+			h := http.Header{"Content-Encoding": {"gzip"}}
+			return &http.Response{
+				StatusCode: http.StatusForbidden,
+				Header:     h,
+				Body:       io.NopCloser(bytes.NewReader(badCredsGZ)),
+			}, nil
+		}
+		h := rateHeaders("5000", "4999", resetUnix, "core")
+		h.Set("Content-Encoding", "gzip")
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     h,
+			Body:       io.NopCloser(bytes.NewReader(okGZ)),
+		}, nil
+	}, []tokenSnapshot{
+		{id: "t1", token: "tok-revoked", user: "alice"},
+		{id: "t2", token: "tok-good", user: "bob", limits: map[string]limitCat{"core": {Limit: 5000, Remaining: 4000, Reset: now.Add(30 * time.Minute)}}},
+	})
+
+	res, err := c.DoWithOptions(context.Background(), RequestOptions{
+		Method: http.MethodGet,
+		URL:    "https://api.github.com/repos/hackclub/gh-proxy",
+	})
+	if err != nil {
+		t.Fatalf("DoWithOptions failed: %v", err)
+	}
+	if res.Status != http.StatusOK || res.Donor != "bob" || res.ContentEncoding != "gzip" {
+		t.Fatalf("got status=%d donor=%q enc=%q, want 200 bob gzip", res.Status, res.Donor, res.ContentEncoding)
+	}
+	if !bytes.Equal(res.Body, okGZ) {
+		t.Error("expected raw gzip bytes preserved for pass-through")
+	}
+}
+
+func TestClientDoWithOptionsStreamingDecompressAndCapture(t *testing.T) {
+	now := time.Date(2026, 12, 28, 12, 0, 0, 0, time.UTC)
+	resetUnix := strconv.FormatInt(now.Add(30*time.Minute).Unix(), 10)
+	plain := `{"tree":[1,2,3,4,5]}`
+	gzBody := gzipString(t, plain)
+
+	c := newTestClient(&now, func(r *http.Request) (*http.Response, error) {
+		h := rateHeaders("5000", "4999", resetUnix, "core")
+		h.Set("Content-Encoding", "gzip")
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     h,
+			Body:       io.NopCloser(bytes.NewReader(gzBody)),
+		}, nil
+	}, []tokenSnapshot{
+		{id: "t1", token: "tok1", user: "alice"},
+	})
+
+	// Stream decompressed to a non-gzip client while capturing compact gzip bytes.
+	var streamedOut bytes.Buffer
+	res, err := c.DoWithOptions(context.Background(), RequestOptions{
+		Method: http.MethodGet,
+		URL:    "https://api.github.com/repos/hackclub/gh-proxy/git/trees/HEAD",
+		StreamTo: func(status int, headers http.Header, donor string) (io.Writer, bool, int64) {
+			return &streamedOut, true, 1024
+		},
+	})
+	if err != nil {
+		t.Fatalf("DoWithOptions stream failed: %v", err)
+	}
+	if !res.Streamed || res.Truncated || res.ReadErr != nil {
+		t.Fatalf("res flags = streamed:%v truncated:%v readErr:%v", res.Streamed, res.Truncated, res.ReadErr)
+	}
+	if streamedOut.String() != plain {
+		t.Errorf("streamedOut = %q, want %q", streamedOut.String(), plain)
+	}
+	if !bytes.Equal(res.Body, gzBody) || res.ContentEncoding != "gzip" {
+		t.Error("expected captured Body to keep raw gzip bytes")
+	}
+
+	// Verify maxCapture truncation stops buffering without aborting stream.
+	streamedOut.Reset()
+	res, err = c.DoWithOptions(context.Background(), RequestOptions{
+		Method: http.MethodGet,
+		URL:    "https://api.github.com/repos/hackclub/gh-proxy/git/trees/HEAD",
+		StreamTo: func(status int, headers http.Header, donor string) (io.Writer, bool, int64) {
+			return &streamedOut, true, 4 // smaller than gzBody
+		},
+	})
+	if err != nil {
+		t.Fatalf("truncated stream failed: %v", err)
+	}
+	if !res.Streamed || !res.Truncated || len(res.Body) != 0 {
+		t.Fatalf("expected Streamed=true Truncated=true Body=empty, got %+v", res)
+	}
+	if streamedOut.String() != plain {
+		t.Errorf("truncated stream still must deliver full body to client, got %q", streamedOut.String())
+	}
+}
+
+func TestClientDoWithOptionsIfNoneMatch304SkipsStream(t *testing.T) {
+	now := time.Date(2026, 12, 28, 12, 0, 0, 0, time.UTC)
+	resetUnix := strconv.FormatInt(now.Add(30*time.Minute).Unix(), 10)
+	var gotINM string
+
+	c := newTestClient(&now, func(r *http.Request) (*http.Response, error) {
+		gotINM = r.Header.Get("If-None-Match")
+		return makeResp(http.StatusNotModified, rateHeaders("5000", "4999", resetUnix, "core"), ""), nil
+	}, []tokenSnapshot{
+		{id: "t1", token: "tok1", user: "alice"},
+	})
+
+	streamCalled := false
+	res, err := c.DoWithOptions(context.Background(), RequestOptions{
+		Method:      http.MethodGet,
+		URL:         "https://api.github.com/repos/hackclub/gh-proxy",
+		IfNoneMatch: `"etag-abc"`,
+		StreamTo: func(status int, headers http.Header, donor string) (io.Writer, bool, int64) {
+			streamCalled = true
+			return io.Discard, false, 1024
+		},
+	})
+	if err != nil {
+		t.Fatalf("DoWithOptions failed: %v", err)
+	}
+	if gotINM != `"etag-abc"` {
+		t.Errorf("If-None-Match = %q, want %q", gotINM, `"etag-abc"`)
+	}
+	if res.Status != http.StatusNotModified || streamCalled {
+		t.Errorf("status=%d streamCalled=%v, want 304 false", res.Status, streamCalled)
 	}
 }
