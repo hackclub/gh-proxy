@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"io"
@@ -49,7 +50,7 @@ func newTestClient(now *time.Time, rt roundTripFunc, snaps []tokenSnapshot) *Cli
 	c.tokens.now = func() time.Time { return *now }
 	c.tokens.applySnapshot(snaps)
 	if rt != nil {
-		c.http = &http.Client{Transport: rt}
+		c.SetTransport(rt)
 	}
 	return c
 }
@@ -548,18 +549,57 @@ func gzipString(t *testing.T, s string) []byte {
 
 func TestTransportEnablesHTTP2AndDisablesAutoDecompression(t *testing.T) {
 	c := New(nil)
-	tr, ok := c.http.Transport.(*http.Transport)
-	if !ok {
-		t.Fatalf("transport = %T, want *http.Transport", c.http.Transport)
+	if len(c.httpPool) != httpPoolSize {
+		t.Fatalf("len(httpPool) = %d, want %d", len(c.httpPool), httpPoolSize)
 	}
-	if !tr.ForceAttemptHTTP2 {
-		t.Error("expected ForceAttemptHTTP2 to be true")
+	var sharedCache tls.ClientSessionCache
+	for i, hc := range c.httpPool {
+		tr, ok := hc.Transport.(*http.Transport)
+		if !ok {
+			t.Fatalf("pool[%d] transport = %T, want *http.Transport", i, hc.Transport)
+		}
+		if !tr.ForceAttemptHTTP2 {
+			t.Errorf("pool[%d]: expected ForceAttemptHTTP2 to be true", i)
+		}
+		if !tr.DisableCompression {
+			t.Errorf("pool[%d]: expected DisableCompression to be true", i)
+		}
+		if tr.TLSClientConfig == nil || tr.TLSClientConfig.MinVersion != tls.VersionTLS13 {
+			t.Errorf("pool[%d]: expected TLS 1.3 MinVersion", i)
+		}
+		if tr.TLSClientConfig.ClientSessionCache == nil {
+			t.Errorf("pool[%d]: expected shared ClientSessionCache", i)
+		}
+		if i == 0 {
+			sharedCache = tr.TLSClientConfig.ClientSessionCache
+		} else if tr.TLSClientConfig.ClientSessionCache != sharedCache {
+			t.Errorf("pool[%d]: expected all transports to share one TLS session cache", i)
+		}
 	}
-	if !tr.DisableCompression {
-		t.Error("expected DisableCompression to be true for gzip pass-through")
+
+	// Verify round-robin distributes across every pooled client.
+	seen := map[*http.Client]int{}
+	for range httpPoolSize * 3 {
+		seen[c.httpClient()]++
 	}
-	if tr.MaxIdleConnsPerHost < 100 {
-		t.Errorf("MaxIdleConnsPerHost = %d, want >= 100", tr.MaxIdleConnsPerHost)
+	if len(seen) != httpPoolSize {
+		t.Errorf("round-robin hit %d clients, want %d", len(seen), httpPoolSize)
+	}
+}
+
+func TestClientWarmupHitsAllPooledTransports(t *testing.T) {
+	var hits atomic.Int32
+	c := New(nil)
+	c.SetTransport(roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		if r.Method != http.MethodHead || r.URL.Host != "api.github.com" {
+			t.Errorf("unexpected warmup req: %s %s", r.Method, r.URL)
+		}
+		hits.Add(1)
+		return makeResp(http.StatusOK, nil, ""), nil
+	}))
+	c.Warmup(context.Background())
+	if got := hits.Load(); got != httpPoolSize {
+		t.Errorf("warmup hits = %d, want %d", got, httpPoolSize)
 	}
 }
 

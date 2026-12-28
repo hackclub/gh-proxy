@@ -335,3 +335,122 @@ func TestWSHubBroadcastRecentNeverBlocks(t *testing.T) {
 		t.Errorf("len(broadcast) = %d, want %d", len(h.broadcast), cap(h.broadcast))
 	}
 }
+
+func TestProxyNegativeCaches404And301Not500(t *testing.T) {
+	var calls atomic.Int32
+	s, apiKey := newTestProxyServer(t, 60, 0, func(r *http.Request) (*http.Response, error) {
+		calls.Add(1)
+		switch {
+		case strings.Contains(r.URL.Path, "missing"):
+			return &http.Response{
+				StatusCode: http.StatusNotFound,
+				Header:     ghHeaders("", false),
+				Body:       io.NopCloser(strings.NewReader(`{"message":"Not Found"}`)),
+			}, nil
+		case strings.Contains(r.URL.Path, "moved"):
+			return &http.Response{
+				StatusCode: http.StatusMovedPermanently,
+				Header:     ghHeaders("", false),
+				Body:       io.NopCloser(strings.NewReader(`{"message":"Moved"}`)),
+			}, nil
+		default:
+			return &http.Response{
+				StatusCode: http.StatusInternalServerError,
+				Header:     ghHeaders("", false),
+				Body:       io.NopCloser(strings.NewReader(`{"message":"oops"}`)),
+			}, nil
+		}
+	})
+	s.cfg = config.Load()
+	s.cfg.BaseURL = testBaseURL
+	s.cfg.MaxProxyBodyBytes = 1 << 20
+
+	get := func(path string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodGet, path, nil)
+		req.Header.Set("X-API-Key", apiKey)
+		w := httptest.NewRecorder()
+		s.Router.ServeHTTP(w, req)
+		return w
+	}
+
+	// 404 caches on second call.
+	if w := get("/gh/repos/a/missing"); w.Code != 404 || w.Header().Get("X-Gh-Proxy-Cache") != "miss" {
+		t.Fatalf("first 404: %d %q", w.Code, w.Header().Get("X-Gh-Proxy-Cache"))
+	}
+	if w := get("/gh/repos/a/missing"); w.Code != 404 || w.Header().Get("X-Gh-Proxy-Cache") != "hit" {
+		t.Fatalf("second 404: %d %q, want 404 hit", w.Code, w.Header().Get("X-Gh-Proxy-Cache"))
+	}
+	// 301 caches on second call.
+	if w := get("/gh/repos/a/moved"); w.Code != 301 || w.Header().Get("X-Gh-Proxy-Cache") != "miss" {
+		t.Fatalf("first 301: %d %q", w.Code, w.Header().Get("X-Gh-Proxy-Cache"))
+	}
+	if w := get("/gh/repos/a/moved"); w.Code != 301 || w.Header().Get("X-Gh-Proxy-Cache") != "hit" {
+		t.Fatalf("second 301: %d %q, want 301 hit", w.Code, w.Header().Get("X-Gh-Proxy-Cache"))
+	}
+	// 500 must NEVER be cached.
+	get("/gh/repos/a/boom")
+	get("/gh/repos/a/boom")
+	if got := calls.Load(); got != 4 {
+		t.Errorf("upstream calls = %d, want 4 (1x404 + 1x301 + 2x500)", got)
+	}
+}
+
+func TestProxyGraphQLCanonicalizesEquivalentBodies(t *testing.T) {
+	var calls atomic.Int32
+	s, apiKey := newTestProxyServer(t, 60, 0, func(r *http.Request) (*http.Response, error) {
+		calls.Add(1)
+		h := ghHeaders("", false)
+		h.Set("X-RateLimit-Resource", "graphql")
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     h,
+			Body:       io.NopCloser(strings.NewReader(`{"data":{"ok":true}}`)),
+		}, nil
+	})
+
+	post := func(body string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, "/gh/graphql", strings.NewReader(body))
+		req.Header.Set("X-API-Key", apiKey)
+		w := httptest.NewRecorder()
+		s.Router.ServeHTTP(w, req)
+		return w
+	}
+
+	w1 := post(`{"variables":{"b":2,"a":1},"query":"  query { viewer { login } }  "}`)
+	if w1.Code != 200 || w1.Header().Get("X-Gh-Proxy-Cache") != "miss" {
+		t.Fatalf("first gql: %d %q", w1.Code, w1.Header().Get("X-Gh-Proxy-Cache"))
+	}
+	w2 := post(`{"query":"query { viewer { login } }","variables":{"a":1,"b":2}}`)
+	if w2.Code != 200 || w2.Header().Get("X-Gh-Proxy-Cache") != "hit" {
+		t.Fatalf("second equivalent gql: %d %q, want hit", w2.Code, w2.Header().Get("X-Gh-Proxy-Cache"))
+	}
+	if calls.Load() != 1 {
+		t.Errorf("calls = %d, want 1", calls.Load())
+	}
+}
+
+func TestLoggingResponseWriterForwardsFlush(t *testing.T) {
+	rec := httptest.NewRecorder()
+	lrw := &loggingResponseWriter{ResponseWriter: rec, status: 200}
+	sw := newSwallowErrorWriter(lrw)
+	if sw.flusher == nil {
+		t.Fatal("expected loggingResponseWriter to implement http.Flusher")
+	}
+	_, _ = sw.Write([]byte("chunk"))
+	if !rec.Flushed {
+		t.Error("expected Write through swallowErrorWriter to flush underlying recorder")
+	}
+}
+
+func TestPublicRoutesSendCacheControl(t *testing.T) {
+	s := newDiscoveryServer(t)
+	for _, p := range []string{"/openapi.json", "/docs", "/llms.txt", "/robots.txt", "/sitemap.xml", "/assets/favicon.svg"} {
+		w := do(t, s, http.MethodGet, p, nil)
+		if w.Code != http.StatusOK {
+			t.Fatalf("GET %s = %d, want 200", p, w.Code)
+		}
+		if cc := w.Header().Get("Cache-Control"); !strings.Contains(cc, "public") {
+			t.Errorf("GET %s Cache-Control = %q, want public", p, cc)
+		}
+	}
+}

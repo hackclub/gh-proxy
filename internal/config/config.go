@@ -18,6 +18,7 @@ type Config struct {
 	MaxCacheTime         timeDuration
 	MaxCacheSizeMB       int64
 	CacheStaleWhileReval timeDuration
+	NegativeCacheTime    timeDuration
 	DBMaxConns           int32
 	DBMaxIdleConns       int32
 	DBConnMaxLifetime    int32
@@ -41,6 +42,7 @@ func Load() Config {
 	maxCacheTime := parseInt(getenv("MAX_CACHE_TIME", "300"))
 	maxCacheSize := parseInt(getenv("MAX_CACHE_SIZE_MB", "100"))
 	cacheSWR := parseInt(getenv("CACHE_STALE_WHILE_REVALIDATE", "60"))
+	negativeCacheTime := parseInt(getenv("NEGATIVE_CACHE_TIME", "60"))
 	cfg := Config{
 		DatabaseURL:          getenv("DATABASE_URL", "postgres://ghproxy:ghproxy@localhost:5433/ghproxy?sslmode=disable"),
 		BaseURL:              getenv("BASE_URL", "http://localhost:8080"),
@@ -51,6 +53,7 @@ func Load() Config {
 		MaxCacheTime:         timeDuration{Seconds: maxCacheTime},
 		MaxCacheSizeMB:       maxCacheSize,
 		CacheStaleWhileReval: timeDuration{Seconds: cacheSWR},
+		NegativeCacheTime:    timeDuration{Seconds: negativeCacheTime},
 		DBMaxConns:           parseInt32(getenv("DB_MAX_CONNS", "20")),
 		DBMaxIdleConns:       parseInt32(getenv("DB_MAX_IDLE_CONNS", "2")),        // pgxpool MinConns
 		DBConnMaxLifetime:    parseInt32(getenv("DB_CONN_MAX_LIFETIME", "1800")),  // 30 minutes
