@@ -31,6 +31,7 @@ import (
 	"github.com/gorilla/websocket"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"golang.org/x/sync/singleflight"
 
 	"gh-proxy/internal/cache"
 	"gh-proxy/internal/config"
@@ -41,7 +42,7 @@ type Server struct {
 	Router *mux.Router
 	pool   *pgxpool.Pool
 	cfg    config.Config
-	cache  *cache.Cache
+	cache  *cache.MemoryCache
 	gh     *gh.Client
 	u      upgrader
 	// metrics
@@ -49,9 +50,11 @@ type Server struct {
 	cacheHits atomic.Int64
 	hub       *wsHub
 	tmpl      *template.Template
-	// rate limiting
-	ratelimit *rateLimiter
-	apiKeys   *apiKeyCache
+	// rate limiting & request coalescing
+	ratelimit    *rateLimiter
+	apiKeys      *apiKeyCache
+	sf           singleflight.Group
+	revalidating singleflight.Group
 	// buffered request logs and usage counters
 	usage     *statsWriter
 	stopUsage context.CancelFunc
@@ -61,7 +64,7 @@ func New(pool *pgxpool.Pool, cfg config.Config) *Server {
 	s := &Server{
 		pool:      pool,
 		cfg:       cfg,
-		cache:     cache.New(pool, cfg.MaxCacheTime.Duration(), cfg.MaxCacheSizeMB),
+		cache:     cache.NewMemory(cfg.MaxCacheTime.Duration(), cfg.MaxCacheSizeMB, cfg.CacheStaleWhileReval.Duration()),
 		gh:        gh.New(pool),
 		hub:       newWSHub(),
 		ratelimit: newRateLimiter(),
@@ -77,7 +80,7 @@ func New(pool *pgxpool.Pool, cfg config.Config) *Server {
 	s.u = upgrader{Upgrader: websocket.Upgrader{CheckOrigin: s.checkWebsocketOrigin}}
 	s.tmpl = template.Must(template.ParseFS(templatesFS, "templates/*.html"))
 	go s.hub.run()
-	go s.cacheJanitor()
+	go s.cacheJanitor(usageCtx)
 
 	s.Router = s.routes()
 	return s
@@ -147,14 +150,18 @@ func (s *Server) wrapMiddleware(h http.Handler) http.Handler {
 	return s.requestLogger(s.rateLimitPolicyHeader(h))
 }
 
-func (s *Server) cacheJanitor() {
+func (s *Server) cacheJanitor(ctx context.Context) {
+	t := time.NewTicker(1 * time.Minute)
+	defer t.Stop()
 	for {
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-		if err := s.cache.Cleanup(ctx); err != nil {
-			log.Printf("cache cleanup failed: %v", err)
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+			if s.cache != nil {
+				s.cache.Cleanup()
+			}
 		}
-		cancel()
-		time.Sleep(1 * time.Minute)
 	}
 }
 
@@ -440,77 +447,131 @@ func (s *Server) serveProxy(w http.ResponseWriter, r *http.Request, target strin
 	defer r.Body.Close()
 
 	fullTarget := targetWithQuery(target, r.URL.RawQuery)
+	cat := ghCategory(fullTarget)
+	acceptsGzip := clientAcceptsGzip(r.Header.Get("Accept-Encoding"))
+	cacheable := isCacheableRequest(r.Method, fullTarget, body)
+	noCache := requestDisablesCache(r)
 
-	cacheable := r.Method == http.MethodGet || r.Method == http.MethodHead
-	// Try cache first (GET/HEAD only)
-	if cacheable {
-		if status, hdrJSON, cached, hit, err := s.cache.Get(r.Context(), r.Method, fullTarget, body); err == nil && hit {
-			wHeaderFromJSON(w.Header(), hdrJSON)
-			// add debug headers
-			w.Header().Set("X-Gh-Proxy-Cache", "hit")
-			w.Header().Set("X-Gh-Proxy-Category", ghCategory(fullTarget))
-			setRateLimitHeaders(w.Header(), rlState)
-			w.Header().Set("X-Gh-Proxy-Client", display)
-			w.WriteHeader(status)
-			_, _ = w.Write(cached)
-			s.afterRequest(r.Context(), start, apiKeyHash, display, r.Method, r.URL.Path, status, true)
-			return
-		}
-	}
+	var cacheKey, ifNoneMatch string
+	var staleEntry cache.Entry
+	var hasStale bool
 
-	// Fetch from GitHub and cache
-	status, hdr, respBody, donor, err := s.gh.Do(r.Context(), r.Method, fullTarget, body)
-	if err != nil {
-		log.Println("proxy error:", err)
-	}
-	var poolErr *gh.PoolExhaustedError
-	if status == 0 && errors.As(err, &poolErr) {
-		setRateLimitHeaders(w.Header(), rlState)
-		wait := 1
-		if !poolErr.Reset.IsZero() {
-			if secs := int(math.Ceil(time.Until(poolErr.Reset).Seconds())); secs > wait {
-				wait = secs
+	if cacheable && s.cache != nil {
+		cacheKey = cache.Key(r.Method, fullTarget, body)
+		entry, state := s.cache.Lookup(cacheKey)
+		if noCache {
+			if entry.ETag != "" && state != cache.LookupMiss {
+				state = cache.LookupExpiredWithETag
+			} else {
+				state = cache.LookupMiss
 			}
-			w.Header().Set("X-RateLimit-Reset", strconv.FormatInt(poolErr.Reset.Unix(), 10))
 		}
-		w.Header().Set("Retry-After", strconv.Itoa(wait))
-		w.Header().Set("X-RateLimit-Remaining", "0")
-		w.Header().Set("X-RateLimit-Resource", poolErr.Category)
-		s.jsonError(w, "UPSTREAM_RATE_LIMITED", "All donated GitHub tokens are temporarily rate limited", fmt.Sprintf("Retry after %d second(s) when the next token quota resets", wait), http.StatusTooManyRequests)
-		s.afterRequest(r.Context(), start, apiKeyHash, display, r.Method, r.URL.Path, http.StatusTooManyRequests, false)
-		return
-	}
-	// The upstream call never reached GitHub (no usable donated token, DNS,
-	// TLS, timeout). Report it as a JSON error rather than writing a zero
-	// status, which would abort the connection.
-	if status == 0 {
-		setRateLimitHeaders(w.Header(), rlState)
-		s.jsonError(w, "UPSTREAM_ERROR", "Could not reach the GitHub API", "The proxy could not complete the upstream request; retry with backoff", http.StatusBadGateway)
-		s.afterRequest(r.Context(), start, apiKeyHash, display, r.Method, r.URL.Path, http.StatusBadGateway, false)
-		return
-	}
-	// Cache successful, cacheable responses (GitHub API responses are safe to cache even if private)
-	if cacheable && status == http.StatusOK {
-		// Skip caching only if explicitly no-cache or no-store
-		if cc := strings.ToLower(hdr.Get("Cache-Control")); !strings.Contains(cc, "no-cache") && !strings.Contains(cc, "no-store") {
-			hdrJSON, _ := json.Marshal(hdr)
-			_ = s.cache.Put(r.Context(), r.Method, fullTarget, body, status, hdrJSON, respBody)
+		switch state {
+		case cache.LookupFresh:
+			sendGzip := entry.ContentEncoding == "gzip" && acceptsGzip
+			writeProxyHeaders(w.Header(), entry.Headers, "hit", cat, display, "", rlState, sendGzip)
+			w.WriteHeader(entry.Status)
+			writeProxyBody(w, r.Method, entry.Body, entry.ContentEncoding, sendGzip)
+			s.afterRequest(r.Context(), start, apiKeyHash, display, r.Method, r.URL.Path, entry.Status, true)
+			return
+		case cache.LookupStale:
+			sendGzip := entry.ContentEncoding == "gzip" && acceptsGzip
+			writeProxyHeaders(w.Header(), entry.Headers, "stale", cat, display, "", rlState, sendGzip)
+			w.WriteHeader(entry.Status)
+			writeProxyBody(w, r.Method, entry.Body, entry.ContentEncoding, sendGzip)
+			s.afterRequest(r.Context(), start, apiKeyHash, display, r.Method, r.URL.Path, entry.Status, true)
+			s.revalidateAsync(cacheKey, r.Method, fullTarget, body, entry.ETag)
+			return
+		case cache.LookupExpiredWithETag:
+			ifNoneMatch = entry.ETag
+			staleEntry = entry
+			hasStale = true
 		}
 	}
 
-	wHeaderCopy(w.Header(), hdr)
-	// annotate debug headers
-	w.Header().Set("X-Gh-Proxy-Cache", "miss")
-	w.Header().Set("X-Gh-Proxy-Category", ghCategory(fullTarget))
-	setRateLimitHeaders(w.Header(), rlState)
-	w.Header().Set("X-Gh-Proxy-Client", display)
-	if donor != "" {
-		w.Header().Set("X-Gh-Proxy-Donor", donor)
+	if !cacheable {
+		s.proxyDirect(w, r, start, apiKeyHash, display, fullTarget, cat, body, rlState, acceptsGzip, false, "", "", cache.Entry{}, false)
+		return
 	}
-	w.WriteHeader(status)
-	_, _ = w.Write(respBody)
 
-	s.afterRequest(r.Context(), start, apiKeyHash, display, r.Method, r.URL.Path, status, false)
+	// Coalesce concurrent misses for the same cacheable request so bursts share
+	// one upstream round trip. The leader streams directly to its client while
+	// capturing the body for the cache and coalesced followers.
+	streamed := false
+	streamStatus := 0
+	val, err, _ := s.sf.Do(cacheKey, func() (any, error) {
+		fctx, cancel := context.WithTimeout(context.Background(), upstreamFetchTimeout)
+		defer cancel()
+		opts := gh.RequestOptions{
+			Method:      r.Method,
+			URL:         fullTarget,
+			Body:        body,
+			IfNoneMatch: ifNoneMatch,
+			StreamTo: func(status int, headers http.Header, donor string) (io.Writer, bool, int64) {
+				streamed = true
+				streamStatus = status
+				upstreamGzip := gh.IsGzip(headers)
+				sendGzip := upstreamGzip && acceptsGzip
+				writeProxyHeaders(w.Header(), headers, "miss", cat, display, donor, rlState, sendGzip)
+				w.WriteHeader(status)
+				return &swallowErrorWriter{w: w}, upstreamGzip && !acceptsGzip, s.maxCaptureBytes(true)
+			},
+		}
+		res, doErr := s.gh.DoWithOptions(fctx, opts)
+		if doErr != nil {
+			log.Println("proxy error:", doErr)
+		}
+		if res.Status == 0 {
+			return nil, doErr
+		}
+		if res.Status == http.StatusNotModified && hasStale && s.cache != nil {
+			refreshed, ok := s.cache.Refresh(cacheKey, res.Headers)
+			if !ok {
+				refreshed = staleEntry
+			}
+			return &fetchResult{
+				status:      refreshed.Status,
+				headers:     refreshed.Headers,
+				body:        refreshed.Body,
+				encoding:    refreshed.ContentEncoding,
+				donor:       res.Donor,
+				cacheStatus: "revalidated",
+			}, nil
+		}
+		if s.cache != nil && isCacheableResponse(cat, res) {
+			s.cache.Put(cacheKey, res.Status, res.Headers, res.Body, res.ContentEncoding)
+		}
+		return &fetchResult{
+			status:      res.Status,
+			headers:     res.Headers.Clone(),
+			body:        res.Body,
+			encoding:    res.ContentEncoding,
+			donor:       res.Donor,
+			cacheStatus: "miss",
+			truncated:   res.Truncated,
+			readErr:     res.ReadErr,
+		}, nil
+	})
+
+	if streamed {
+		s.afterRequest(r.Context(), start, apiKeyHash, display, r.Method, r.URL.Path, streamStatus, false)
+		return
+	}
+	if err != nil || val == nil {
+		s.writeUpstreamError(w, r, start, apiKeyHash, display, rlState, err)
+		return
+	}
+	res := val.(*fetchResult)
+	if res.truncated || res.readErr != nil {
+		// Leader response was too large to capture or failed mid-stream; fetch directly.
+		s.proxyDirect(w, r, start, apiKeyHash, display, fullTarget, cat, body, rlState, acceptsGzip, true, cacheKey, "", cache.Entry{}, false)
+		return
+	}
+	sendGzip := res.encoding == "gzip" && acceptsGzip
+	writeProxyHeaders(w.Header(), res.headers, res.cacheStatus, cat, display, res.donor, rlState, sendGzip)
+	w.WriteHeader(res.status)
+	writeProxyBody(w, r.Method, res.body, res.encoding, sendGzip)
+	s.afterRequest(r.Context(), start, apiKeyHash, display, r.Method, r.URL.Path, res.status, false)
 }
 
 // afterRequest runs once the response has been written; start is when the
@@ -698,19 +759,6 @@ func ghCategory(u string) string {
 
 func wHeaderCopy(dst http.Header, src http.Header) {
 	for k, v := range src {
-		if isHopByHop(k) || isBlockedResponseHeader(k) {
-			continue
-		}
-		for _, vv := range v {
-			dst.Add(k, vv)
-		}
-	}
-}
-
-func wHeaderFromJSON(dst http.Header, b []byte) {
-	var m map[string][]string
-	_ = json.Unmarshal(b, &m)
-	for k, v := range m {
 		if isHopByHop(k) || isBlockedResponseHeader(k) {
 			continue
 		}
@@ -1050,8 +1098,14 @@ func (h *wsHub) run() {
 }
 
 func (h *wsHub) broadcastRecent(v any) {
+	if h.clientCount.Load() == 0 {
+		return
+	}
 	b, _ := json.Marshal(map[string]any{"type": "recent", "data": v})
-	h.broadcast <- b
+	select {
+	case h.broadcast <- b:
+	default:
+	}
 }
 
 type wsClient struct {

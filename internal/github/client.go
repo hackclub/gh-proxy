@@ -2,14 +2,17 @@ package github
 
 import (
 	"bytes"
+	"compress/gzip"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"log"
+	"net"
 	"net/http"
 	"net/url"
+	"path"
 	"strconv"
 	"strings"
 	"sync"
@@ -46,13 +49,19 @@ const (
 type rateKey struct{ tokenID, category string }
 
 func New(pool *pgxpool.Pool) *Client {
-	// Optimized HTTP client for high throughput
+	dialer := &net.Dialer{
+		Timeout:   5 * time.Second,
+		KeepAlive: 30 * time.Second,
+	}
 	transport := &http.Transport{
-		MaxIdleConns:          100,
-		MaxIdleConnsPerHost:   20,
+		DialContext:           dialer.DialContext,
+		ForceAttemptHTTP2:     true,
+		MaxIdleConns:          200,
+		MaxIdleConnsPerHost:   100,
 		IdleConnTimeout:       90 * time.Second,
 		TLSHandshakeTimeout:   5 * time.Second,
 		ResponseHeaderTimeout: 10 * time.Second,
+		DisableCompression:    true,
 	}
 
 	return &Client{
@@ -94,6 +103,7 @@ func (c *Client) refreshRate(tokenID string, token string) {
 
 	req, _ := http.NewRequestWithContext(ctx, "GET", "https://api.github.com/rate_limit", nil)
 	req.Header.Set("Accept", "application/vnd.github+json")
+	req.Header.Set("Accept-Encoding", "gzip")
 	if token != "" {
 		req.Header.Set("Authorization", "Bearer "+token)
 	}
@@ -102,8 +112,17 @@ func (c *Client) refreshRate(tokenID string, token string) {
 		return
 	}
 	defer resp.Body.Close()
+	bodyReader := io.Reader(resp.Body)
+	if IsGzip(resp.Header) {
+		gz, gzErr := gzip.NewReader(resp.Body)
+		if gzErr != nil {
+			return
+		}
+		defer gz.Close()
+		bodyReader = gz
+	}
 	var rr rateAPIResp
-	_ = json.NewDecoder(resp.Body).Decode(&rr)
+	_ = json.NewDecoder(bodyReader).Decode(&rr)
 	// One connection, one round trip for every category.
 	batch := &pgx.Batch{}
 	for k, v := range rr.Resources {
@@ -208,6 +227,27 @@ func (c *Client) RunTokenSync(ctx context.Context, every time.Duration) {
 			syncOnce()
 		}
 	}
+}
+
+// StaticToken defines an in-memory token for standalone or test setups.
+type StaticToken struct {
+	ID    string
+	Token string
+	User  string
+}
+
+// SetStaticTokens loads a fixed token set into the in-memory pool.
+func (c *Client) SetStaticTokens(tokens []StaticToken) {
+	snaps := make([]tokenSnapshot, len(tokens))
+	for i, t := range tokens {
+		snaps[i] = tokenSnapshot{id: t.ID, token: t.Token, user: t.User}
+	}
+	c.tokens.applySnapshot(snaps)
+}
+
+// SetTransport replaces the underlying HTTP transport used for GitHub requests.
+func (c *Client) SetTransport(rt http.RoundTripper) {
+	c.http.Transport = rt
 }
 
 // InvalidateTokens triggers a background refresh of the in-memory token pool so
@@ -345,70 +385,156 @@ func isRevokedResponse(status int, body []byte) bool {
 	return false
 }
 
+// IsGzip reports whether h carries Content-Encoding: gzip.
+func IsGzip(h http.Header) bool {
+	return strings.EqualFold(strings.TrimSpace(h.Get("Content-Encoding")), "gzip")
+}
+
+// Gunzip decompresses a gzipped payload.
+func Gunzip(b []byte) ([]byte, error) {
+	if len(b) == 0 {
+		return nil, nil
+	}
+	r, err := gzip.NewReader(bytes.NewReader(b))
+	if err != nil {
+		return nil, err
+	}
+	defer r.Close()
+	return io.ReadAll(r)
+}
+
+func gunzipIfNeeded(h http.Header, b []byte) []byte {
+	if !IsGzip(h) || len(b) == 0 {
+		return b
+	}
+	plain, err := Gunzip(b)
+	if err != nil {
+		return b
+	}
+	return plain
+}
+
+// RequestOptions configures an upstream GitHub API call.
+type RequestOptions struct {
+	Method      string
+	URL         string
+	Body        []byte
+	IfNoneMatch string
+	// StreamTo, when non-nil, is called as soon as headers arrive for
+	// non-retryable REST responses (not 304, 401, 403, 429, or GraphQL 200).
+	// If it returns a non-nil writer, the response body is streamed straight to
+	// dst (decompressed if decompressStream is true) while up to maxCapture raw
+	// bytes are captured into Response.Body for caching and coalesced callers.
+	StreamTo func(status int, headers http.Header, donor string) (dst io.Writer, decompressStream bool, maxCapture int64)
+}
+
+// Response is returned by DoWithOptions.
+type Response struct {
+	Status          int
+	Headers         http.Header
+	Body            []byte
+	ContentEncoding string // "" or "gzip"
+	Donor           string
+	Streamed        bool
+	Truncated       bool
+	ReadErr         error
+}
+
+type limitedBuffer struct {
+	buf       bytes.Buffer
+	limit     int64
+	truncated bool
+}
+
+func (l *limitedBuffer) Write(p []byte) (int, error) {
+	if l.limit < 0 {
+		l.truncated = true
+		return len(p), nil
+	}
+	if l.truncated {
+		return len(p), nil
+	}
+	if l.limit > 0 && int64(l.buf.Len())+int64(len(p)) > l.limit {
+		l.truncated = true
+		l.buf.Reset()
+		return len(p), nil
+	}
+	_, _ = l.buf.Write(p)
+	return len(p), nil
+}
+
 func (c *Client) Do(ctx context.Context, method, rawURL string, body []byte) (status int, headers http.Header, respBody []byte, donor string, err error) {
-	parsed, perr := url.Parse(rawURL)
+	res, err := c.DoWithOptions(ctx, RequestOptions{
+		Method: method,
+		URL:    rawURL,
+		Body:   body,
+	})
+	return res.Status, res.Headers, res.Body, res.Donor, err
+}
+
+func (c *Client) DoWithOptions(ctx context.Context, opts RequestOptions) (Response, error) {
+	parsed, perr := parseGitHubURL(opts.URL)
 	if perr != nil {
-		return 0, nil, nil, "", fmt.Errorf("invalid url: %w", perr)
+		return Response{}, perr
 	}
-	if parsed.Scheme != "https" || parsed.Host != "api.github.com" {
-		return 0, nil, nil, "", fmt.Errorf("disallowed request target")
-	}
-	safeURL := parsed.String()
-	cat := categoryFor(safeURL)
+	cat := categoryFor(parsed.Path)
 	if err := c.ensureTokensLoaded(ctx); err != nil {
-		return 0, nil, nil, "", err
+		return Response{}, err
 	}
 
 	tried := make(map[string]struct{}, maxAttempts)
+	var lastRes Response
 	var lastErr error
 
 	for attempt := 1; attempt <= maxAttempts; attempt++ {
 		tok, release, earliestReset, perr := c.tokens.pick(cat, tried)
 		if perr != nil {
-			if status != 0 {
-				return status, headers, respBody, donor, lastErr
+			if lastRes.Status != 0 {
+				return lastRes, lastErr
 			}
 			if errors.Is(perr, errPoolExhausted) {
-				return 0, nil, nil, "", &PoolExhaustedError{Category: cat, Reset: earliestReset}
+				return Response{}, &PoolExhaustedError{Category: cat, Reset: earliestReset}
 			}
-			return 0, nil, nil, "", perr
+			return Response{}, perr
 		}
 		tried[tok.id] = struct{}{}
 
-		st, hdr, b, sendErr := c.send(ctx, method, safeURL, body, tok, release)
+		res, sendErr := c.send(ctx, opts, parsed, cat, tok, release)
 		if sendErr != nil {
-			return 0, nil, nil, "", sendErr
+			return Response{}, sendErr
 		}
-		status, headers, respBody, donor = st, hdr, b, tok.user
+		lastRes = res
 		lastErr = nil
 
-		if isRevokedResponse(st, b) {
-			c.tokens.remove(tok.id)
-			if c.pool != nil {
-				_, _ = c.pool.Exec(ctx, `UPDATE donated_tokens SET revoked=true WHERE id=$1`, tok.id)
-			}
-			logMsg := "token unauthorized; marked revoked"
-			if tok.user != "" {
-				logMsg += " (@" + tok.user + ")"
-			}
-			log.Println(logMsg)
-			lastErr = errors.New(logMsg)
-			if attempt < maxAttempts {
-				continue
-			}
-			return status, headers, respBody, donor, lastErr
+		if res.Streamed {
+			return res, nil
 		}
 
-		// GitHub reports the token's remaining quota on every response; only ask
-		// /rate_limit when the headers are missing.
-		if !c.recordRateHeaders(tok.id, cat, hdr) {
-			go c.refreshRate(tok.id, tok.token)
+		// Inspect decompressed body only when checking error or GraphQL payloads.
+		if res.Status == http.StatusUnauthorized || res.Status == http.StatusForbidden {
+			plain := gunzipIfNeeded(res.Headers, res.Body)
+			if isRevokedResponse(res.Status, plain) {
+				c.tokens.remove(tok.id)
+				if c.pool != nil {
+					_, _ = c.pool.Exec(ctx, `UPDATE donated_tokens SET revoked=true WHERE id=$1`, tok.id)
+				}
+				logMsg := "token unauthorized; marked revoked"
+				if tok.user != "" {
+					logMsg += " (@" + tok.user + ")"
+				}
+				log.Println(logMsg)
+				lastErr = errors.New(logMsg)
+				if attempt < maxAttempts {
+					continue
+				}
+				return res, lastErr
+			}
 		}
 
 		now := c.tokens.now()
-		resCat := responseResource(hdr, cat)
+		resCat := responseResource(res.Headers, cat)
 
-		if reset, exhausted := quotaReset(st, hdr); exhausted {
+		if reset, exhausted := quotaReset(res.Status, res.Headers); exhausted {
 			until := reset
 			if !until.After(now) {
 				until = now.Add(minCooldown)
@@ -417,51 +543,178 @@ func (c *Client) Do(ctx context.Context, method, rawURL string, body []byte) (st
 			if attempt < maxAttempts {
 				continue
 			}
-			return status, headers, respBody, donor, nil
+			return res, nil
 		}
 
-		if isGraphQLRateLimited(cat, st, b) {
-			until := now.Add(minCooldown)
-			if reset, rerr := strconv.ParseInt(hdr.Get("X-RateLimit-Reset"), 10, 64); rerr == nil {
-				if rt := time.Unix(reset, 0); rt.After(until) {
-					until = rt
+		if cat == "graphql" && res.Status == http.StatusOK {
+			plain := gunzipIfNeeded(res.Headers, res.Body)
+			if isGraphQLRateLimited(cat, res.Status, plain) {
+				until := now.Add(minCooldown)
+				if reset, rerr := strconv.ParseInt(res.Headers.Get("X-RateLimit-Reset"), 10, 64); rerr == nil {
+					if rt := time.Unix(reset, 0); rt.After(until) {
+						until = rt
+					}
 				}
+				c.tokens.setCooldown(tok.id, resCat, until)
+				if attempt < maxAttempts {
+					continue
+				}
+				return res, nil
 			}
-			c.tokens.setCooldown(tok.id, resCat, until)
-			if attempt < maxAttempts {
-				continue
-			}
-			return status, headers, respBody, donor, nil
 		}
 
-		if cd, isSecondary := secondaryCooldown(st, hdr, b, now); isSecondary {
-			c.tokens.setCooldown(tok.id, resCat, now.Add(cd))
-			return status, headers, respBody, donor, nil
+		if res.Status == http.StatusForbidden || res.Status == http.StatusTooManyRequests {
+			plain := gunzipIfNeeded(res.Headers, res.Body)
+			if cd, isSecondary := secondaryCooldown(res.Status, res.Headers, plain, now); isSecondary {
+				c.tokens.setCooldown(tok.id, resCat, now.Add(cd))
+				return res, nil
+			}
 		}
 
-		return status, headers, respBody, donor, nil
+		return res, nil
 	}
 
-	return status, headers, respBody, donor, lastErr
+	return lastRes, lastErr
 }
 
-func (c *Client) send(ctx context.Context, method, safeURL string, body []byte, tok tokenSelection, release func()) (int, http.Header, []byte, error) {
-	defer release()
-	req, err := http.NewRequestWithContext(ctx, method, safeURL, bytes.NewReader(body))
-	if err != nil {
-		return 0, nil, nil, err
+func canStreamResponse(method, cat string, status int) bool {
+	if status == http.StatusNotModified ||
+		status == http.StatusUnauthorized ||
+		status == http.StatusForbidden ||
+		status == http.StatusTooManyRequests {
+		return false
 	}
+	if cat == "graphql" && status == http.StatusOK {
+		return false
+	}
+	return true
+}
+
+type githubTarget struct {
+	Path     string
+	RawPath  string
+	RawQuery string
+}
+
+func parseGitHubURL(rawURL string) (githubTarget, error) {
+	parsed, err := url.Parse(rawURL)
+	if err != nil {
+		return githubTarget{}, fmt.Errorf("invalid url: %w", err)
+	}
+	if parsed.Scheme != "https" || parsed.Host != "api.github.com" || parsed.User != nil || parsed.Opaque != "" {
+		return githubTarget{}, fmt.Errorf("disallowed request target")
+	}
+	// Reject path traversal segments so callers cannot escape intended API paths.
+	for _, seg := range strings.Split(parsed.Path, "/") {
+		if seg == ".." {
+			return githubTarget{}, fmt.Errorf("disallowed request path")
+		}
+	}
+	cleanPath := "/"
+	if parsed.Path != "" {
+		cleanPath = path.Clean("/" + parsed.Path)
+		if strings.HasSuffix(parsed.Path, "/") && cleanPath != "/" {
+			cleanPath += "/"
+		}
+	}
+	rawPath := ""
+	if parsed.RawPath != "" && !strings.Contains(parsed.RawPath, "..") && parsed.EscapedPath() == parsed.RawPath {
+		rawPath = parsed.RawPath
+	}
+	return githubTarget{
+		Path:     cleanPath,
+		RawPath:  rawPath,
+		RawQuery: parsed.RawQuery,
+	}, nil
+}
+
+func (c *Client) send(ctx context.Context, opts RequestOptions, target githubTarget, cat string, tok tokenSelection, release func()) (Response, error) {
+	defer release()
+	req, err := http.NewRequestWithContext(ctx, opts.Method, "https://api.github.com/", bytes.NewReader(opts.Body))
+	if err != nil {
+		return Response{}, err
+	}
+	req.URL.Path = target.Path
+	req.URL.RawPath = target.RawPath
+	req.URL.RawQuery = target.RawQuery
 	req.Header.Set("Accept", "application/vnd.github+json")
+	req.Header.Set("Accept-Encoding", "gzip")
 	req.Header.Set("X-GitHub-Api-Version", "2022-11-28")
 	req.Header.Set("User-Agent", "gh-proxy/1.0")
 	req.Header.Set("Authorization", "Bearer "+tok.token)
+	if opts.IfNoneMatch != "" && (opts.Method == http.MethodGet || opts.Method == http.MethodHead) {
+		req.Header.Set("If-None-Match", opts.IfNoneMatch)
+	}
 	resp, err := c.http.Do(req)
 	if err != nil {
-		return 0, nil, nil, err
+		return Response{}, err
 	}
 	defer resp.Body.Close()
-	b, _ := io.ReadAll(resp.Body)
-	return resp.StatusCode, resp.Header, b, nil
+
+	// Record rate limit headers as soon as headers arrive, unless the token
+	// might be revoked (401/403 bad credentials is checked by the caller).
+	if resp.StatusCode != http.StatusUnauthorized && resp.StatusCode != http.StatusForbidden {
+		if !c.recordRateHeaders(tok.id, cat, resp.Header) {
+			go c.refreshRate(tok.id, tok.token)
+		}
+	}
+
+	enc := ""
+	if IsGzip(resp.Header) {
+		enc = "gzip"
+	}
+
+	if opts.StreamTo != nil && canStreamResponse(opts.Method, cat, resp.StatusCode) {
+		if dst, decompressStream, maxCapture := opts.StreamTo(resp.StatusCode, resp.Header, tok.user); dst != nil {
+			capBuf := &limitedBuffer{limit: maxCapture}
+			var readErr error
+			hasBody := opts.Method != http.MethodHead && resp.StatusCode != http.StatusNoContent
+			if hasBody {
+				tee := io.TeeReader(resp.Body, capBuf)
+				if decompressStream && enc == "gzip" {
+					gz, gzErr := gzip.NewReader(tee)
+					if gzErr != nil {
+						if !errors.Is(gzErr, io.EOF) {
+							readErr = gzErr
+						}
+					} else {
+						_, readErr = io.Copy(dst, gz)
+						_ = gz.Close()
+					}
+				} else {
+					_, readErr = io.Copy(dst, tee)
+				}
+			}
+			return Response{
+				Status:          resp.StatusCode,
+				Headers:         resp.Header,
+				Body:            capBuf.buf.Bytes(),
+				ContentEncoding: enc,
+				Donor:           tok.user,
+				Streamed:        true,
+				Truncated:       capBuf.truncated,
+				ReadErr:         readErr,
+			}, nil
+		}
+	}
+
+	b, readErr := io.ReadAll(resp.Body)
+	if resp.StatusCode == http.StatusForbidden {
+		plain := gunzipIfNeeded(resp.Header, b)
+		if !isRevokedResponse(resp.StatusCode, plain) {
+			if !c.recordRateHeaders(tok.id, cat, resp.Header) {
+				go c.refreshRate(tok.id, tok.token)
+			}
+		}
+	}
+	return Response{
+		Status:          resp.StatusCode,
+		Headers:         resp.Header,
+		Body:            b,
+		ContentEncoding: enc,
+		Donor:           tok.user,
+		ReadErr:         readErr,
+	}, nil
 }
 
 func (c *Client) recordRateHeaders(tokenID, category string, h http.Header) bool {

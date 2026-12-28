@@ -183,7 +183,7 @@ spending a request. GitHub's own upstream quota is passed through separately as 
 ## How it works (one‑minute version)
 
 * **Token rotation:** Donated tokens are stored (read‑only scope) and kept in an in‑memory pool synced from Postgres. Requests are spread across healthy tokens by remaining quota and concurrency; exhausted, cooling‑down, and revoked tokens are skipped automatically and failed requests retry with another token.
-* **Caching:** GET/HEAD successful responses are cached in Postgres with a TTL and size cap. Periodic jobs trim old cache rows and keep only recent request logs.
+* **Caching:** Successful GET/HEAD and read‑only GraphQL responses are cached in a byte‑budgeted in‑memory LRU cache with TTL, ETag (`If-None-Match`) revalidation, stale‑while‑revalidate, gzip pass‑through, and `singleflight` request coalescing. Periodic jobs trim expired cache entries and keep only recent request logs.
 * **Rate limiting:** Each API key has a per‑second limit (default **10 rps**) configured when the key is created.
 
 ---
