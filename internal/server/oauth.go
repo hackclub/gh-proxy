@@ -121,5 +121,6 @@ func (s *Server) handleGitHubCallback(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	log.Printf("oauth: token stored for @%s", user.Login)
+	s.gh.InvalidateTokens()
 	http.Redirect(w, r, "/", http.StatusSeeOther)
 }

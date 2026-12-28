@@ -509,7 +509,8 @@
                   "MISSING_FIELDS",
                   "NOT_FOUND",
                   "METHOD_NOT_ALLOWED",
-                  "UPSTREAM_ERROR"
+                  "UPSTREAM_ERROR",
+                  "UPSTREAM_RATE_LIMITED"
                 ]
               },
               "message": {

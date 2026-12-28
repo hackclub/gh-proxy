@@ -72,6 +72,7 @@ func New(pool *pgxpool.Pool, cfg config.Config) *Server {
 	usageCtx, s.stopUsage = context.WithCancel(context.Background())
 	go s.usage.run(usageCtx, time.Second)
 	go s.gh.RunRateWriter(usageCtx, time.Second)
+	go s.gh.RunTokenSync(usageCtx, 10*time.Second)
 	go s.broadcastStatsLoop(usageCtx, time.Second)
 	s.u = upgrader{Upgrader: websocket.Upgrader{CheckOrigin: s.checkWebsocketOrigin}}
 	s.tmpl = template.Must(template.ParseFS(templatesFS, "templates/*.html"))
@@ -461,6 +462,23 @@ func (s *Server) serveProxy(w http.ResponseWriter, r *http.Request, target strin
 	status, hdr, respBody, donor, err := s.gh.Do(r.Context(), r.Method, fullTarget, body)
 	if err != nil {
 		log.Println("proxy error:", err)
+	}
+	var poolErr *gh.PoolExhaustedError
+	if status == 0 && errors.As(err, &poolErr) {
+		setRateLimitHeaders(w.Header(), rlState)
+		wait := 1
+		if !poolErr.Reset.IsZero() {
+			if secs := int(math.Ceil(time.Until(poolErr.Reset).Seconds())); secs > wait {
+				wait = secs
+			}
+			w.Header().Set("X-RateLimit-Reset", strconv.FormatInt(poolErr.Reset.Unix(), 10))
+		}
+		w.Header().Set("Retry-After", strconv.Itoa(wait))
+		w.Header().Set("X-RateLimit-Remaining", "0")
+		w.Header().Set("X-RateLimit-Resource", poolErr.Category)
+		s.jsonError(w, "UPSTREAM_RATE_LIMITED", "All donated GitHub tokens are temporarily rate limited", fmt.Sprintf("Retry after %d second(s) when the next token quota resets", wait), http.StatusTooManyRequests)
+		s.afterRequest(r.Context(), start, apiKeyHash, display, r.Method, r.URL.Path, http.StatusTooManyRequests, false)
+		return
 	}
 	// The upstream call never reached GitHub (no usable donated token, DNS,
 	// TLS, timeout). Report it as a JSON error rather than writing a zero
