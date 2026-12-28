@@ -697,3 +697,25 @@ func TestClientDoWithOptionsIfNoneMatch304SkipsStream(t *testing.T) {
 		t.Errorf("status=%d streamCalled=%v, want 304 false", res.Status, streamCalled)
 	}
 }
+
+func TestParseGitHubURLValidation(t *testing.T) {
+	bad := []string{
+		"http://api.github.com/zen",
+		"https://evil.example.com/zen",
+		"https://user@api.github.com/zen",
+		"https://api.github.com/repos/a/b/../../admin",
+	}
+	for _, u := range bad {
+		if _, err := parseGitHubURL(u); err == nil {
+			t.Errorf("parseGitHubURL(%q) unexpectedly succeeded", u)
+		}
+	}
+
+	got, err := parseGitHubURL("https://api.github.com/repos/hackclub/gh-proxy/git/trees/HEAD?recursive=1")
+	if err != nil {
+		t.Fatalf("valid URL failed: %v", err)
+	}
+	if got.Path != "/repos/hackclub/gh-proxy/git/trees/HEAD" || got.RawQuery != "recursive=1" {
+		t.Errorf("got = %+v", got)
+	}
+}

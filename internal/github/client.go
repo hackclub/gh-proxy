@@ -12,6 +12,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"path"
 	"strconv"
 	"strings"
 	"sync"
@@ -472,15 +473,11 @@ func (c *Client) Do(ctx context.Context, method, rawURL string, body []byte) (st
 }
 
 func (c *Client) DoWithOptions(ctx context.Context, opts RequestOptions) (Response, error) {
-	parsed, perr := url.Parse(opts.URL)
+	parsed, perr := parseGitHubURL(opts.URL)
 	if perr != nil {
-		return Response{}, fmt.Errorf("invalid url: %w", perr)
+		return Response{}, perr
 	}
-	if parsed.Scheme != "https" || parsed.Host != "api.github.com" {
-		return Response{}, fmt.Errorf("disallowed request target")
-	}
-	safeURL := parsed.String()
-	cat := categoryFor(safeURL)
+	cat := categoryFor(parsed.Path)
 	if err := c.ensureTokensLoaded(ctx); err != nil {
 		return Response{}, err
 	}
@@ -502,7 +499,7 @@ func (c *Client) DoWithOptions(ctx context.Context, opts RequestOptions) (Respon
 		}
 		tried[tok.id] = struct{}{}
 
-		res, sendErr := c.send(ctx, opts, safeURL, cat, tok, release)
+		res, sendErr := c.send(ctx, opts, parsed, cat, tok, release)
 		if sendErr != nil {
 			return Response{}, sendErr
 		}
@@ -593,12 +590,53 @@ func canStreamResponse(method, cat string, status int) bool {
 	return true
 }
 
-func (c *Client) send(ctx context.Context, opts RequestOptions, safeURL, cat string, tok tokenSelection, release func()) (Response, error) {
+type githubTarget struct {
+	Path     string
+	RawPath  string
+	RawQuery string
+}
+
+func parseGitHubURL(rawURL string) (githubTarget, error) {
+	parsed, err := url.Parse(rawURL)
+	if err != nil {
+		return githubTarget{}, fmt.Errorf("invalid url: %w", err)
+	}
+	if parsed.Scheme != "https" || parsed.Host != "api.github.com" || parsed.User != nil || parsed.Opaque != "" {
+		return githubTarget{}, fmt.Errorf("disallowed request target")
+	}
+	// Reject path traversal segments so callers cannot escape intended API paths.
+	for _, seg := range strings.Split(parsed.Path, "/") {
+		if seg == ".." {
+			return githubTarget{}, fmt.Errorf("disallowed request path")
+		}
+	}
+	cleanPath := "/"
+	if parsed.Path != "" {
+		cleanPath = path.Clean("/" + parsed.Path)
+		if strings.HasSuffix(parsed.Path, "/") && cleanPath != "/" {
+			cleanPath += "/"
+		}
+	}
+	rawPath := ""
+	if parsed.RawPath != "" && !strings.Contains(parsed.RawPath, "..") && parsed.EscapedPath() == parsed.RawPath {
+		rawPath = parsed.RawPath
+	}
+	return githubTarget{
+		Path:     cleanPath,
+		RawPath:  rawPath,
+		RawQuery: parsed.RawQuery,
+	}, nil
+}
+
+func (c *Client) send(ctx context.Context, opts RequestOptions, target githubTarget, cat string, tok tokenSelection, release func()) (Response, error) {
 	defer release()
-	req, err := http.NewRequestWithContext(ctx, opts.Method, safeURL, bytes.NewReader(opts.Body))
+	req, err := http.NewRequestWithContext(ctx, opts.Method, "https://api.github.com/", bytes.NewReader(opts.Body))
 	if err != nil {
 		return Response{}, err
 	}
+	req.URL.Path = target.Path
+	req.URL.RawPath = target.RawPath
+	req.URL.RawQuery = target.RawQuery
 	req.Header.Set("Accept", "application/vnd.github+json")
 	req.Header.Set("Accept-Encoding", "gzip")
 	req.Header.Set("X-GitHub-Api-Version", "2022-11-28")
