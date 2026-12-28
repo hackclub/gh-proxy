@@ -26,7 +26,13 @@ type Client struct {
 
 	ratesMu sync.Mutex
 	rates   map[rateKey]limitCat
+
+	exhaustedMu sync.Mutex
+	exhausted   map[rateKey]time.Time
 }
+
+// maxAttempts bounds how many donated tokens one request may try.
+const maxAttempts = 3
 
 type rateKey struct{ tokenID, category string }
 
@@ -41,8 +47,9 @@ func New(pool *pgxpool.Pool) *Client {
 	}
 
 	return &Client{
-		pool:  pool,
-		rates: make(map[rateKey]limitCat),
+		pool:      pool,
+		rates:     make(map[rateKey]limitCat),
+		exhausted: make(map[rateKey]time.Time),
 		http: &http.Client{
 			Timeout:   15 * time.Second, // Faster timeout for high throughput
 			Transport: transport,
@@ -98,18 +105,61 @@ func (c *Client) refreshRate(tokenID string, token string) {
 	_ = c.pool.SendBatch(ctx, batch).Close()
 }
 
-func (c *Client) chooseToken(ctx context.Context, category string) (id, token, user string, err error) {
+// chooseToken picks a random token from those with the largest share of their
+// quota left, skipping tokens GitHub has just refused. A token that is unused,
+// or whose window has reset, counts as full.
+func (c *Client) chooseToken(ctx context.Context, category string, skip []string) (id, token, user string, err error) {
 	err = c.pool.QueryRow(ctx, `
 		SELECT dt.id::text, dt.token, dt.github_user
 		FROM donated_tokens dt
-		LEFT JOIN token_rate_limits tr ON tr.token_id = dt.id AND tr.category = $1
-		WHERE dt.revoked = false
-		ORDER BY COALESCE(tr.remaining, 0) DESC, COALESCE(tr.reset, 'epoch') ASC, COALESCE(dt.last_ok_at, 'epoch') ASC
-		LIMIT 1`, category).Scan(&id, &token, &user)
+		LEFT JOIN token_rate_limits tr ON tr.token_id = dt.id AND tr.category = $1 AND tr.reset > now()
+		WHERE dt.revoked = false AND dt.id <> ALL($2::text[]::uuid[])
+		ORDER BY ceil(10 * COALESCE(tr.remaining::float8 / NULLIF(tr.rate_limit, 0), 1)) DESC, random()
+		LIMIT 1`, category, skip).Scan(&id, &token, &user)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return "", "", "", errors.New("no donated tokens")
+		return "", "", "", errNoTokens
 	}
 	return id, token, user, err
+}
+
+var errNoTokens = errors.New("no donated tokens")
+
+// markExhausted stops a token being used for a category until its quota resets.
+func (c *Client) markExhausted(tokenID, category string, until time.Time) {
+	c.exhaustedMu.Lock()
+	defer c.exhaustedMu.Unlock()
+	c.exhausted[rateKey{tokenID, category}] = until
+}
+
+func (c *Client) exhaustedTokens(category string) []string {
+	c.exhaustedMu.Lock()
+	defer c.exhaustedMu.Unlock()
+	ids := []string{}
+	for k, until := range c.exhausted {
+		if !time.Now().Before(until) {
+			delete(c.exhausted, k)
+		} else if k.category == category {
+			ids = append(ids, k.tokenID)
+		}
+	}
+	return ids
+}
+
+// quotaReset reports when a token can be used again if GitHub refused the
+// request because its hourly quota is used up. Secondary limits do not count:
+// they are about how fast we send, so another token must not retry them.
+func quotaReset(status int, h http.Header) (time.Time, bool) {
+	if status != http.StatusForbidden && status != http.StatusTooManyRequests {
+		return time.Time{}, false
+	}
+	if h.Get("X-RateLimit-Remaining") != "0" || h.Get("Retry-After") != "" {
+		return time.Time{}, false
+	}
+	reset, err := strconv.ParseInt(h.Get("X-RateLimit-Reset"), 10, 64)
+	if err != nil {
+		return time.Time{}, false
+	}
+	return time.Unix(reset, 0), true
 }
 
 func categoryFor(url string) string {
@@ -135,10 +185,35 @@ func (c *Client) Do(ctx context.Context, method, rawURL string, body []byte) (st
 	}
 	safeURL := parsed.String()
 	cat := categoryFor(safeURL)
-	id, token, user, err := c.chooseToken(ctx, cat)
-	if err != nil {
-		return 0, nil, nil, "", err
+	for attempt := 1; ; attempt++ {
+		id, token, user, err := c.chooseToken(ctx, cat, c.exhaustedTokens(cat))
+		if errors.Is(err, errNoTokens) {
+			if status != 0 {
+				return status, headers, respBody, donor, nil
+			}
+			// Every token is used up, so let GitHub say when the quota resets.
+			id, token, user, err = c.chooseToken(ctx, cat, []string{})
+			attempt = maxAttempts
+		}
+		if err != nil {
+			return 0, nil, nil, "", err
+		}
+		status, headers, respBody, donor, err = c.send(ctx, method, safeURL, body, cat, id, token, user)
+		if err != nil {
+			return status, headers, respBody, donor, err
+		}
+		reset, used := quotaReset(status, headers)
+		if !used {
+			return status, headers, respBody, donor, nil
+		}
+		c.markExhausted(id, cat, reset)
+		if attempt >= maxAttempts {
+			return status, headers, respBody, donor, nil
+		}
 	}
+}
+
+func (c *Client) send(ctx context.Context, method, safeURL string, body []byte, cat, id, token, user string) (status int, headers http.Header, respBody []byte, donor string, err error) {
 	req, err := http.NewRequestWithContext(ctx, method, safeURL, bytes.NewReader(body))
 	if err != nil {
 		return 0, nil, nil, "", err

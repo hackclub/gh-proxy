@@ -182,7 +182,7 @@ spending a request. GitHub's own upstream quota is passed through separately as 
 
 ## How it works (one‑minute version)
 
-* **Token rotation:** Donated tokens are stored (read‑only scope). The proxy rotates tokens and tracks category‑specific GitHub rate limits. Revoked/unauthorized tokens are marked and skipped automatically.
+* **Token rotation:** Donated tokens are stored (read‑only scope). The proxy rotates tokens and tracks category‑specific GitHub rate limits. A token whose quota runs out is skipped until it resets, and the request is retried with another one. Revoked/unauthorized tokens are marked and skipped automatically.
 * **Caching:** GET/HEAD successful responses are cached in Postgres with a TTL and size cap. Periodic jobs trim old cache rows and keep only recent request logs.
 * **Rate limiting:** Each API key has a per‑second limit (default **10 rps**) configured when the key is created.
 
